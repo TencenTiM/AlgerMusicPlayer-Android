@@ -12,6 +12,7 @@ import com.algermusic.player.data.api.obj
 import com.algermusic.player.data.api.primitiveStrOrEmpty
 import com.algermusic.player.data.api.str
 import com.algermusic.player.data.local.SettingsRepository
+import com.algermusic.player.model.LxScriptItem
 import com.algermusic.player.model.MusicQualityLevel
 import com.algermusic.player.model.SongItem
 import kotlinx.coroutines.CancellationException
@@ -20,7 +21,12 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
@@ -110,6 +116,71 @@ class UnblockMusicService(
 
     /** 歌曲+目标音质 → 上次给出目标音质的源（本次运行期内有效） */
     private val bestPlatformMemo = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** 各音源及落雪脚本实时测速延迟（ms；-1 表示超时/不可达） */
+    private val _sourceLatencyMs = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val sourceLatencyMs: StateFlow<Map<String, Long>> = _sourceLatencyMs.asStateFlow()
+
+    fun recordSourceLatency(key: String, latencyMs: Long) {
+        if (key.isBlank()) return
+        _sourceLatencyMs.update { it + (key.lowercase() to latencyMs) }
+    }
+
+    /**
+     * 并发探测全部内置音源与已导入落雪脚本的实时延迟（ms）。
+     */
+    suspend fun probeAllSourceLatencies(lxScripts: List<LxScriptItem>) = withContext(Dispatchers.IO) {
+        val builtInTargets = listOf(
+            "netease" to "https://music.163.com/",
+            "gdmusic" to GD_TIME_URL,
+            "pyncmd" to "https://api.vkeys.cn/",
+            "kuwo" to "http://search.kuwo.cn/",
+            "kugou" to "http://mobilecdn.kugou.com/",
+            "migu" to "https://c.musicapp.migu.cn/",
+            "qq" to "https://u.y.qq.com/",
+            "joox" to "https://api.joox.com/"
+        )
+        val latencyClient = client.newBuilder()
+            .connectTimeout(3200, TimeUnit.MILLISECONDS)
+            .readTimeout(3200, TimeUnit.MILLISECONDS)
+            .followRedirects(true)
+            .build()
+
+        coroutineScope {
+            val builtInJobs = builtInTargets.map { (key, url) ->
+                async {
+                    val t0 = System.currentTimeMillis()
+                    val ms = try {
+                        val req = Request.Builder()
+                            .url(url)
+                            .header("User-Agent", BROWSER_UA)
+                            .head()
+                            .build()
+                        latencyClient.newCall(req).execute().use {
+                            (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                        }
+                    } catch (_: Throwable) {
+                        -1L
+                    }
+                    recordSourceLatency(key, ms)
+                    key to ms
+                }
+            }
+            val lxJobs = lxScripts.map { script ->
+                async {
+                    val ms = lxHost?.probeScriptLatency(script) ?: -1L
+                    recordSourceLatency("lx:${script.id}", ms)
+                    script to ms
+                }
+            }
+            builtInJobs.awaitAll()
+            val lxResults = lxJobs.awaitAll()
+            val validLx = lxResults.filter { it.first.enabled && it.second > 0L }.map { it.second }
+            if (lxResults.isNotEmpty()) {
+                recordSourceLatency("lxmusic", validLx.minOrNull() ?: -1L)
+            }
+        }
+    }
 
     private val gdSyncMutex = Mutex()
     @Volatile

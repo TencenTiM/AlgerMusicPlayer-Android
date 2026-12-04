@@ -7,6 +7,7 @@ import com.algermusic.player.model.ImageUriHelper
 import com.algermusic.player.model.MusicQualityLevel
 import com.algermusic.player.model.PlaylistItem
 import com.algermusic.player.model.QqUserProfile
+import com.algermusic.player.model.RadioItem
 import com.algermusic.player.model.SongItem
 import com.algermusic.player.model.SongQualityTier
 import kotlinx.coroutines.Dispatchers
@@ -116,7 +117,44 @@ class QqMusicService(
             "soar" to "飙升榜",
             "new" to "新歌榜",
             "mainland" to "内地榜",
-            "hktw" to "港台榜"
+            "hktw" to "港台榜",
+            "west" to "欧美榜",
+            "japan" to "日本榜",
+            "korea" to "韩国榜"
+        )
+
+        val NEW_SONG_AREAS: List<Pair<Int, String>> = listOf(
+            5 to "最新",
+            1 to "内地",
+            2 to "港台",
+            3 to "欧美",
+            4 to "韩国",
+            6 to "日本"
+        )
+
+        val ARTIST_AREAS: List<Pair<Int, String>> = listOf(
+            -100 to "全部",
+            200 to "内地",
+            2 to "港台",
+            5 to "欧美",
+            4 to "日本",
+            3 to "韩国"
+        )
+
+        val ARTIST_SEXES: List<Pair<Int, String>> = listOf(
+            -100 to "全部",
+            0 to "男歌手",
+            1 to "女歌手",
+            2 to "乐队/组合"
+        )
+
+        val ALBUM_AREAS: List<Pair<Int, String>> = listOf(
+            1 to "内地",
+            2 to "港台",
+            3 to "欧美",
+            4 to "韩国",
+            5 to "日本",
+            6 to "其他"
         )
 
         val PLAYLIST_CATEGORIES: List<Pair<String, String>> = listOf(
@@ -676,12 +714,41 @@ class QqMusicService(
         list
     }
 
+    fun hasLoggedInSession(): Boolean {
+        val ck = settingsRepo.currentSettings.qqMusicCookie
+        val uin = settingsRepo.currentSettings.qqMusicUin
+        val hasKey = extractCookieField(ck, "qm_keyst").isNotBlank() ||
+            extractCookieField(ck, "qqmusic_key").isNotBlank() ||
+            extractCookieField(ck, "p_skey").isNotBlank()
+        return hasKey && uin.isNotBlank()
+    }
+
+    private fun postMusicu(payload: String): JsonObject? {
+        return runCatching {
+            val cookie = settingsRepo.currentSettings.qqMusicCookie
+            val req = Request.Builder()
+                .url("https://u.y.qq.com/cgi-bin/musicu.fcg")
+                .header("User-Agent", CHROME_UA)
+                .header("Referer", "https://y.qq.com/")
+                .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                JsonHelper.parseObjectOrNull(resp.body?.string())
+            }
+        }.getOrNull()
+    }
+
     suspend fun getBoardSongs(boardKey: String = "hot"): List<SongItem> = withContext(Dispatchers.IO) {
         val topId = when (boardKey) {
             "soar" -> 62
             "new" -> 27
             "mainland" -> 5
             "hktw" -> 59
+            "west" -> 3
+            "japan" -> 17
+            "korea" -> 16
             else -> 26
         }
         val list = mutableListOf<SongItem>()
@@ -697,23 +764,221 @@ class QqMusicService(
                     })
                 })
             }.toString()
-            val req = Request.Builder()
-                .url("https://u.y.qq.com/cgi-bin/musicu.fcg")
-                .header("User-Agent", CHROME_UA)
-                .header("Referer", "https://y.qq.com/")
-                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use
-                val doc = JsonHelper.parseObjectOrNull(resp.body?.string()) ?: return@use
-                val arr = doc.obj("req_0")?.obj("data")?.arr("songInfoList") ?: return@use
-                for (el in arr) {
-                    val song = el.asObjOrNull()?.let(::normalizeQqSong) ?: continue
-                    list.add(song)
-                }
+            val doc = postMusicu(payload) ?: return@runCatching
+            val arr = doc.obj("req_0")?.obj("data")?.arr("songInfoList") ?: return@runCatching
+            for (el in arr) {
+                val song = el.asObjOrNull()?.let(::normalizeQqSong) ?: continue
+                list.add(song)
             }
         }
         list
+    }
+
+    suspend fun getNewSongs(areaType: Int = 5): List<SongItem> = withContext(Dispatchers.IO) {
+        val payload = buildJsonObject {
+            put("req_0", buildJsonObject {
+                put("module", "newsong.NewSongServer")
+                put("method", "get_new_song_info")
+                put("param", buildJsonObject {
+                    put("type", areaType)
+                })
+            })
+        }.toString()
+        val doc = postMusicu(payload) ?: return@withContext emptyList()
+        val arr = doc.obj("req_0")?.obj("data")?.arr("songlist") ?: return@withContext emptyList()
+        arr.mapNotNull { it.asObjOrNull()?.let(::normalizeQqSong) }
+    }
+
+    suspend fun getArtistsByCategory(
+        area: Int = -100,
+        sex: Int = -100,
+        page: Int = 1,
+        pageSize: Int = 30
+    ): List<ArtistItem> = withContext(Dispatchers.IO) {
+        val sin = maxOf(0, (page - 1) * pageSize)
+        val payload = buildJsonObject {
+            put("req_0", buildJsonObject {
+                put("module", "music.musichallSinger.SingerList")
+                put("method", "GetSingerListIndex")
+                put("param", buildJsonObject {
+                    put("area", area)
+                    put("sex", sex)
+                    put("genre", -100)
+                    put("index", -100)
+                    put("sin", sin)
+                    put("cur_page", page)
+                })
+            })
+        }.toString()
+        val doc = postMusicu(payload) ?: return@withContext emptyList()
+        val arr = doc.obj("req_0")?.obj("data")?.arr("singerlist") ?: return@withContext emptyList()
+        arr.mapNotNull { el ->
+            val obj = el.asObjOrNull() ?: return@mapNotNull null
+            val mid = obj.str("singer_mid").ifBlank { obj.str("mid") }
+            val name = htmlUnescape(obj.str("singer_name").ifBlank { obj.str("name") })
+            if (mid.isBlank() || name.isBlank()) return@mapNotNull null
+            val rawPic = obj.str("singer_pic")
+            val pic = normalizeCoverUrl(rawPic).ifBlank {
+                "https://y.gtimg.cn/music/photo_new/T001R300x300M000$mid.jpg"
+            }
+            ArtistItem(
+                id = obj.long("singer_id").takeIf { it > 0L } ?: abs(mid.hashCode().toLong()),
+                name = name,
+                picUrl = pic,
+                qqMid = mid
+            )
+        }
+    }
+
+    suspend fun getArtistSongs(
+        singerMid: String,
+        artistName: String = "",
+        limit: Int = 50
+    ): List<SongItem> = withContext(Dispatchers.IO) {
+        if (singerMid.isBlank()) {
+            return@withContext if (artistName.isNotBlank()) searchSongs(artistName, 1, limit) else emptyList()
+        }
+        val payload = buildJsonObject {
+            put("req_0", buildJsonObject {
+                put("module", "musichall.song_list_server")
+                put("method", "GetSingerSongList")
+                put("param", buildJsonObject {
+                    put("singerMid", singerMid)
+                    put("order", 1)
+                    put("begin", 0)
+                    put("num", limit)
+                })
+            })
+        }.toString()
+        val doc = postMusicu(payload)
+        val arr = doc?.obj("req_0")?.obj("data")?.arr("songList")
+        val list = arr?.mapNotNull { el ->
+            val obj = el.asObjOrNull() ?: return@mapNotNull null
+            val info = obj.obj("songInfo") ?: obj
+            normalizeQqSong(info)
+        }.orEmpty()
+        if (list.isNotEmpty()) return@withContext list
+        if (artistName.isNotBlank()) searchSongs(artistName, 1, limit) else emptyList()
+    }
+
+    suspend fun getNewAlbums(
+        area: Int = 1,
+        page: Int = 1,
+        pageSize: Int = 24
+    ): List<AlbumItem> = withContext(Dispatchers.IO) {
+        val sin = maxOf(0, (page - 1) * pageSize)
+        val payload = buildJsonObject {
+            put("req_0", buildJsonObject {
+                put("module", "newalbum.NewAlbumServer")
+                put("method", "get_new_album_info")
+                put("param", buildJsonObject {
+                    put("area", area)
+                    put("sin", sin)
+                    put("num", pageSize)
+                })
+            })
+        }.toString()
+        val doc = postMusicu(payload) ?: return@withContext emptyList()
+        val arr = doc.obj("req_0")?.obj("data")?.arr("albums") ?: return@withContext emptyList()
+        arr.mapNotNull { el ->
+            val obj = el.asObjOrNull() ?: return@mapNotNull null
+            val mid = obj.str("mid")
+            val name = htmlUnescape(obj.str("name"))
+            if (mid.isBlank() || name.isBlank()) return@mapNotNull null
+            val singerNames = obj.arr("singers")?.mapNotNull {
+                it.asObjOrNull()?.str("name")?.let(::htmlUnescape)?.takeIf(String::isNotBlank)
+            }.orEmpty().joinToString(" / ")
+            AlbumItem(
+                id = obj.long("id").takeIf { it > 0L } ?: abs(mid.hashCode().toLong()),
+                name = name,
+                picUrl = "https://y.gtimg.cn/music/photo_new/T002R300x300M000$mid.jpg",
+                artistName = singerNames,
+                qqMid = mid
+            )
+        }
+    }
+
+    suspend fun getAlbumSongs(albumMid: String): List<SongItem> = withContext(Dispatchers.IO) {
+        if (albumMid.isBlank()) return@withContext emptyList()
+        val payload = buildJsonObject {
+            put("req_0", buildJsonObject {
+                put("module", "music.musichallAlbum.AlbumSongList")
+                put("method", "GetAlbumSongList")
+                put("param", buildJsonObject {
+                    put("albumMid", albumMid)
+                    put("begin", 0)
+                    put("num", 60)
+                    put("order", 2)
+                })
+            })
+        }.toString()
+        val doc = postMusicu(payload) ?: return@withContext emptyList()
+        val arr = doc.obj("req_0")?.obj("data")?.arr("songList") ?: return@withContext emptyList()
+        arr.mapNotNull { el ->
+            val obj = el.asObjOrNull() ?: return@mapNotNull null
+            val info = obj.obj("songInfo") ?: obj
+            normalizeQqSong(info)
+        }
+    }
+
+    suspend fun getRadioGroups(): List<Pair<String, List<RadioItem>>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url =
+                "https://c.y.qq.com/v8/fcg-bin/fcg_v8_radiolist.fcg?channel=radio&format=json&page=index&tpl=wk&new=1&p=0.5"
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", CHROME_UA)
+                .header("Referer", "https://y.qq.com/")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use emptyList()
+                val doc = JsonHelper.parseObjectOrNull(resp.body?.string()) ?: return@use emptyList()
+                val groups = doc.obj("data")?.obj("data")?.arr("groupList")
+                    ?: doc.obj("data")?.arr("groupList")
+                    ?: return@use emptyList()
+                groups.mapNotNull { gEl ->
+                    val gObj = gEl.asObjOrNull() ?: return@mapNotNull null
+                    val gName = htmlUnescape(gObj.str("name")).ifBlank { "电台" }
+                    val radios = gObj.arr("radioList")?.mapNotNull { rEl ->
+                        val rObj = rEl.asObjOrNull() ?: return@mapNotNull null
+                        val rid = rObj.int("radioId", 0).takeIf { it > 0 } ?: rObj.str("radioId").toIntOrNull() ?: 0
+                        val rName = htmlUnescape(rObj.str("radioName"))
+                        if (rid <= 0 || rName.isBlank()) return@mapNotNull null
+                        RadioItem(
+                            id = "qq_radio_$rid",
+                            source = "qq",
+                            name = rName,
+                            picUrl = normalizeCoverUrl(rObj.str("radioImg")),
+                            category = gName,
+                            playCount = rObj.long("listenNum"),
+                            qqRadioId = rid
+                        )
+                    }.orEmpty()
+                    if (radios.isEmpty()) null else (gName to radios)
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun getRadioSongs(radioId: Int): List<SongItem> = withContext(Dispatchers.IO) {
+        if (radioId <= 0) return@withContext emptyList()
+        val payload = buildJsonObject {
+            put("req_0", buildJsonObject {
+                put("module", "pf.radiosvr")
+                put("method", "GetRadiosonglist")
+                put("param", buildJsonObject {
+                    put("id", radioId)
+                    put("firstplay", 1)
+                    put("num", 30)
+                })
+            })
+        }.toString()
+        val doc = postMusicu(payload) ?: return@withContext emptyList()
+        val arr = doc.obj("req_0")?.obj("data")?.arr("tracks")
+            ?: doc.obj("req_0")?.obj("data")?.arr("track_list")
+            ?: return@withContext emptyList()
+        arr.mapNotNull { it.asObjOrNull()?.let(::normalizeQqSong) }
     }
 
     suspend fun searchSongs(

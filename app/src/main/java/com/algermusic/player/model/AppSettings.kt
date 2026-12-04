@@ -168,6 +168,44 @@ data class WidgetInstanceStyle(
     val lyricLineCount: Int = 2
 )
 
+@Serializable
+enum class VocalStemPreset(
+    val label: String,
+    val shortLabel: String,
+    val vocalGain: Float,
+    val accompanimentGain: Float
+) {
+    ORIGINAL("原声", "原声", 1.0f, 1.0f),
+    ACCOMPANIMENT("纯伴奏 / K歌", "伴奏", 0.0f, 1.1f),
+    VOCAL_ONLY("纯人声", "人声", 1.25f, 0.12f),
+    VOCAL_BOOST("人声增强", "增强", 1.3f, 0.78f),
+    CUSTOM("自定义", "分轨", 1.0f, 1.0f)
+}
+
+@Immutable
+@Serializable
+data class VocalStemConfig(
+    val isEnabled: Boolean = false,
+    val preset: VocalStemPreset = VocalStemPreset.ORIGINAL,
+    val vocalGain: Float = 1.0f,
+    val accompanimentGain: Float = 1.0f
+) {
+    val isEffectivelyActive: Boolean
+        get() = isEnabled && (kotlin.math.abs(vocalGain - 1.0f) > 0.02f || kotlin.math.abs(accompanimentGain - 1.0f) > 0.02f)
+
+    val activePresetLabel: String
+        get() = preset.label
+
+    companion object {
+        fun fromPreset(preset: VocalStemPreset): VocalStemConfig = VocalStemConfig(
+            isEnabled = preset != VocalStemPreset.ORIGINAL,
+            preset = preset,
+            vocalGain = preset.vocalGain,
+            accompanimentGain = preset.accompanimentGain
+        )
+    }
+}
+
 @Immutable
 @Serializable
 data class EqualizerConfig(
@@ -231,6 +269,7 @@ data class AppSettings(
     val lyricLayoutMode: LyricLayoutMode = LyricLayoutMode.NORMAL,
     val sleepTimerFinishCurrentSong: Boolean = false,
     val equalizer: EqualizerConfig = EqualizerConfig(),
+    val stemSeparation: VocalStemConfig = VocalStemConfig(),
     val lastPlayedSong: SongItem? = null,
     val lastPlayedPositionMs: Long = 0L,
     val qqMusicCookie: String = "",

@@ -225,6 +225,7 @@ fun PlayerScreen(
     onDownload: (SongItem) -> Unit,
     onOpenQueue: () -> Unit,
     onOpenEqualizer: () -> Unit,
+    onOpenVocalStemMixer: () -> Unit = {},
     onOpenSourceAndQuality: () -> Unit,
     onOpenComments: (SongItem) -> Unit,
     onOpenMv: ((Long) -> Unit)? = null,
@@ -576,6 +577,8 @@ fun PlayerScreen(
                 onToggleLike = onToggleLike,
                 onDownload = onDownload,
                 onOpenEqualizer = onOpenEqualizer,
+                onOpenVocalStemMixer = onOpenVocalStemMixer,
+                vocalStemConfig = playerState.vocalStemConfig,
                 onOpenSourceAndQuality = onOpenSourceAndQuality,
                 onOpenComments = onOpenComments,
                 onOpenSleepTimer = onOpenSleepTimer,
@@ -652,6 +655,8 @@ fun PlayerScreen(
                     fgPrimary = fgPrimary,
                     onOpenSourceAndQuality = onOpenSourceAndQuality,
                     onOpenEqualizer = onOpenEqualizer,
+                    onOpenVocalStemMixer = onOpenVocalStemMixer,
+                    vocalStemConfig = playerState.vocalStemConfig,
                     onOpenComments = onOpenComments,
                     onDownload = onDownload,
                     onOpenSleepMenu = onOpenSleepTimer,
@@ -1505,6 +1510,8 @@ private fun PlayerTopRightAction(
     fgPrimary: Color,
     onOpenSourceAndQuality: () -> Unit,
     onOpenEqualizer: () -> Unit,
+    onOpenVocalStemMixer: () -> Unit = {},
+    vocalStemConfig: com.algermusic.player.model.VocalStemConfig = com.algermusic.player.model.VocalStemConfig(),
     onOpenComments: (SongItem) -> Unit,
     onDownload: (SongItem) -> Unit,
     onOpenSleepMenu: () -> Unit,
@@ -1553,6 +1560,12 @@ private fun PlayerTopRightAction(
                                 add(AlgerGlassMenuItem(label = "编辑音频标签", onClick = { onOpenTagEditor(song) }))
                             }
                         }
+                        val stemMenuLabel = if (vocalStemConfig.isEffectivelyActive) {
+                            "人声 / 伴奏分轨 (${vocalStemConfig.activePresetLabel})"
+                        } else {
+                            "人声 / 伴奏分轨"
+                        }
+                        add(AlgerGlassMenuItem(label = stemMenuLabel, onClick = onOpenVocalStemMixer))
                         add(AlgerGlassMenuItem(label = "均衡器与音效", onClick = onOpenEqualizer))
                         add(AlgerGlassMenuItem(label = "驾驶模式", onClick = onOpenDrivingMode))
                         if (song != null && song.numericId > 0L) {

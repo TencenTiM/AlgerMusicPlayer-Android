@@ -47,7 +47,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material3.Icon
 import com.algermusic.player.model.EqualizerConfig
+import com.algermusic.player.model.VocalStemConfig
 import com.algermusic.player.ui.theme.CyanPlayHighlight
 import com.algermusic.player.ui.theme.EmeraldAccent
 import com.kyant.shapes.UnevenRoundedRectangle
@@ -68,6 +75,8 @@ fun EqualizerBottomSheet(
         monoAudioEnabled: Boolean?,
         channelBalance: Float?
     ) -> Unit = { _, _, _, _ -> },
+    stemConfig: VocalStemConfig = VocalStemConfig(),
+    onOpenVocalStemMixer: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     backdrop: com.kyant.backdrop.Backdrop? = LocalMainBackdrop.current
 ) {
@@ -83,6 +92,65 @@ fun EqualizerBottomSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            if (onOpenVocalStemMixer != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            if (stemConfig.isEffectivelyActive) EmeraldAccent.copy(alpha = 0.14f)
+                            else MaterialTheme.colorScheme.surfaceContainer
+                        )
+                        .border(
+                            width = 0.8.dp,
+                            color = if (stemConfig.isEffectivelyActive) EmeraldAccent.copy(alpha = 0.45f)
+                            else MaterialTheme.colorScheme.outline,
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        .clickable {
+                            onDismiss()
+                            onOpenVocalStemMixer()
+                        }
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.GraphicEq,
+                            contentDescription = null,
+                            tint = EmeraldAccent,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "实时人声 / 伴奏分轨",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                            )
+                            Text(
+                                text = if (stemConfig.isEffectivelyActive) {
+                                    "已开启 · ${stemConfig.activePresetLabel}"
+                                } else {
+                                    "伴奏 K 歌 · 人声清唱 · 实时滑杆混音"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (stemConfig.isEffectivelyActive) EmeraldAccent else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = Icons.Filled.ChevronRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,

@@ -8,6 +8,7 @@ import com.algermusic.player.model.CommentItem
 import com.algermusic.player.model.MusicQualityLevel
 import com.algermusic.player.model.MvItem
 import com.algermusic.player.model.PlaylistItem
+import com.algermusic.player.model.RadioItem
 import com.algermusic.player.model.SongItem
 import com.algermusic.player.model.SongQualityTier
 import com.algermusic.player.model.UserProfile
@@ -414,6 +415,20 @@ class NeteaseApiClient(
         return playlists.mapNotNull { it.asObjOrNull()?.let(::parsePlaylistElement) }
     }
 
+    fun hasLoggedInCookie(): Boolean {
+        val raw = settingsRepo.currentSettings.neteaseCookie
+        val musicU = extractCookieValue(raw, "MUSIC_U")
+        return musicU.length >= 16 &&
+            !musicU.equals("deleted", ignoreCase = true) &&
+            !musicU.equals("null", ignoreCase = true)
+    }
+
+    private fun extractCookieValue(rawCookie: String, key: String): String {
+        if (rawCookie.isBlank()) return ""
+        val regex = Regex("""(?:^|;\s*)${Regex.escape(key)}=([^;]+)""", RegexOption.IGNORE_CASE)
+        return regex.find(rawCookie)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+    }
+
     suspend fun getNewAlbums(area: String = "ALL", limit: Int = 30, offset: Int = 0): List<AlbumItem> {
         val payload = buildJsonObject {
             put("area", area)
@@ -424,6 +439,146 @@ class NeteaseApiClient(
         val doc = postWeApi("album/new", payload, "/album/new?area=$area&limit=$limit&offset=$offset") ?: return emptyList()
         val albums = doc.arr("albums") ?: return emptyList()
         return albums.mapNotNull { it.asObjOrNull()?.let(::parseAlbumElement) }
+    }
+
+    suspend fun getHighQualityPlaylists(
+        category: String = "全部",
+        limit: Int = 24,
+        before: Long = 0L
+    ): Triple<List<PlaylistItem>, Long, Boolean> {
+        val payload = buildJsonObject {
+            put("cat", category)
+            put("limit", limit)
+            put("lasttime", before)
+            put("total", true)
+        }.toString()
+        val doc = postWeApi(
+            "playlist/highquality/list",
+            payload,
+            "/top/playlist/highquality?cat=${urlEncode(category)}&limit=$limit&before=$before"
+        ) ?: return Triple(emptyList(), 0L, false)
+        val playlists = doc.arr("playlists")?.mapNotNull { it.asObjOrNull()?.let(::parsePlaylistElement) }.orEmpty()
+        val lasttime = doc.long("lasttime", playlists.lastOrNull()?.updateTime ?: 0L)
+        val more = doc.bool("more", playlists.size >= limit)
+        return Triple(playlists, lasttime, more)
+    }
+
+    suspend fun getTopNewSongs(areaId: Int = 0, limit: Int = 50): List<SongItem> {
+        val payload = buildJsonObject {
+            put("areaId", areaId)
+            put("total", true)
+        }.toString()
+        val doc = postWeApi(
+            "v1/discovery/new/songs",
+            payload,
+            "/top/song?type=$areaId"
+        ) ?: return emptyList()
+        val arr = doc.arr("data") ?: return emptyList()
+        return arr.mapNotNull { it.asObjOrNull()?.let(::parseSongElement) }.take(limit)
+    }
+
+    suspend fun getArtistsByCategory(
+        area: Int = -1,
+        type: Int = -1,
+        limit: Int = 30,
+        offset: Int = 0
+    ): List<ArtistItem> {
+        val payload = buildJsonObject {
+            put("type", type)
+            put("area", area)
+            put("initial", -1)
+            put("limit", limit)
+            put("offset", offset)
+            put("total", true)
+        }.toString()
+        val doc = postWeApi(
+            "v1/artist/list",
+            payload,
+            "/artist/list?type=$type&area=$area&limit=$limit&offset=$offset"
+        ) ?: return emptyList()
+        val arr = doc.arr("artists") ?: return emptyList()
+        return arr.mapNotNull { it.asObjOrNull()?.let(::parseArtistElement) }
+    }
+
+    suspend fun getDjRadios(
+        categoryId: Int = 0,
+        limit: Int = 24,
+        offset: Int = 0
+    ): List<RadioItem> {
+        val doc = if (categoryId <= 0) {
+            val payload = buildJsonObject {
+                put("limit", limit)
+                put("offset", offset)
+            }.toString()
+            postWeApi("djradio/hot/v1", payload, "/dj/hot?limit=$limit&offset=$offset")
+        } else {
+            val payload = buildJsonObject {
+                put("cateId", categoryId)
+                put("limit", limit)
+                put("offset", offset)
+            }.toString()
+            postWeApi("dj/radio/hot", payload, "/dj/radio/hot?cateId=$categoryId&limit=$limit&offset=$offset")
+        } ?: return emptyList()
+
+        val arr = doc.arr("djRadios") ?: doc.arr("toplist") ?: return emptyList()
+        return arr.mapNotNull { elem ->
+            val obj = elem.asObjOrNull() ?: return@mapNotNull null
+            val rid = obj.long("id")
+            val name = obj.str("name")
+            if (rid <= 0L || name.isBlank()) return@mapNotNull null
+            RadioItem(
+                id = "wy_dj_$rid",
+                source = "netease",
+                numericId = rid,
+                name = name,
+                picUrl = obj.str("picUrl"),
+                djName = obj.obj("dj")?.str("nickname").orEmpty(),
+                category = obj.str("category"),
+                description = obj.str("rcmdtext").ifBlank { obj.str("desc") },
+                programCount = obj.int("programCount"),
+                playCount = obj.long("playCount"),
+                subCount = obj.long("subCount")
+            )
+        }
+    }
+
+    suspend fun getDjRadioPrograms(
+        radioId: Long,
+        limit: Int = 50,
+        offset: Int = 0
+    ): Pair<List<SongItem>, Boolean> {
+        val payload = buildJsonObject {
+            put("radioId", radioId)
+            put("limit", limit)
+            put("offset", offset)
+            put("asc", false)
+        }.toString()
+        val doc = postWeApi(
+            "dj/program/byradio",
+            payload,
+            "/dj/program?rid=$radioId&limit=$limit&offset=$offset"
+        ) ?: return emptyList<SongItem>() to false
+        val programs = doc.arr("programs") ?: return emptyList<SongItem>() to false
+        val songs = programs.mapNotNull { elem ->
+            val prog = elem.asObjOrNull() ?: return@mapNotNull null
+            val mainSongObj = prog.obj("mainSong") ?: return@mapNotNull null
+            val parsed = parseSongElement(mainSongObj)
+            val progName = prog.str("name").ifBlank { parsed.name }
+            val progCover = prog.str("coverUrl").ifBlank { parsed.picUrl }
+            val djNick = prog.obj("dj")?.str("nickname").orEmpty()
+            val radioName = prog.obj("radio")?.str("name").orEmpty()
+            parsed.copy(
+                name = progName,
+                picUrl = progCover,
+                artists = if (djNick.isNotBlank()) listOf(ArtistItem(name = djNick)) else parsed.artists,
+                album = parsed.album.copy(
+                    name = radioName.ifBlank { parsed.album.name },
+                    picUrl = progCover.ifBlank { parsed.album.picUrl }
+                )
+            )
+        }
+        val more = doc.bool("more", songs.size >= limit)
+        return songs to more
     }
 
     suspend fun getPersonalFm(): List<SongItem> {
@@ -950,6 +1105,60 @@ class NeteaseApiClient(
         URLEncoder.encode(value, StandardCharsets.UTF_8.name()).replace("+", "%20")
 
     companion object {
+        val PLAYLIST_CATEGORIES: List<String> = listOf(
+            "全部", "华语", "欧美", "日语", "韩语", "流行", "摇滚", "民谣", "电子",
+            "说唱", "轻音乐", "古风", "ACG", "影视原声", "怀旧", "治愈", "运动", "夜晚"
+        )
+
+        val NEW_SONG_AREAS: List<Pair<Int, String>> = listOf(
+            0 to "全部",
+            7 to "华语",
+            96 to "欧美",
+            8 to "日本",
+            16 to "韩国"
+        )
+
+        val ARTIST_AREAS: List<Pair<Int, String>> = listOf(
+            -1 to "全部",
+            7 to "华语",
+            96 to "欧美",
+            8 to "日本",
+            16 to "韩国",
+            0 to "其他"
+        )
+
+        val ARTIST_TYPES: List<Pair<Int, String>> = listOf(
+            -1 to "全部",
+            1 to "男歌手",
+            2 to "女歌手",
+            3 to "乐队/组合"
+        )
+
+        val ALBUM_AREAS: List<Pair<String, String>> = listOf(
+            "ALL" to "全部",
+            "ZH" to "华语",
+            "EA" to "欧美",
+            "KR" to "韩国",
+            "JP" to "日本"
+        )
+
+        val DJ_CATEGORIES: List<Pair<Int, String>> = listOf(
+            0 to "热门精选",
+            3 to "情感",
+            2 to "音乐播客",
+            2001 to "创作翻唱",
+            3001 to "二次元",
+            10001 to "有声书",
+            6 to "生活",
+            8 to "脱口秀",
+            11 to "人文历史",
+            10002 to "商业财经",
+            4 to "娱乐",
+            5 to "知识",
+            7 to "广播剧",
+            14 to "亲子"
+        )
+
         const val MOBILE_WEB_LOGIN_URL = "https://music.163.com/m/login"
         const val DESKTOP_WEB_LOGIN_URL = "https://music.163.com/"
 

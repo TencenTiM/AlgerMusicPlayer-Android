@@ -567,6 +567,7 @@ class NasMusicService(
                 val audioNode = audioNodesByName[refLower]
                     ?: audioNodesByStem[refLower.substringBeforeLast('.')]
                     ?: audioNodesByStem[cueStemLower]
+                    ?: audioNodesByName.values.singleOrNull()
                     ?: continue
                 cueConsumedAudioNames.add(audioNode.name.lowercase())
                 val baseLower = audioNode.name.substringBeforeLast('.').lowercase()
@@ -597,7 +598,8 @@ class NasMusicService(
                         durationMs = durMs,
                         clipStartMs = ct.startMs,
                         clipEndMs = ct.endMs,
-                        cueSheetPath = cueNode.decodedHref
+                        cueSheetPath = cueNode.decodedHref,
+                        cueTrackNumber = ct.trackNumber
                     )
                     files.add(
                         NasEntryItem(

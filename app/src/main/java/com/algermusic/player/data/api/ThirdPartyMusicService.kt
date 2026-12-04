@@ -46,10 +46,20 @@ data class SourceHubTab(
     val label: String
 )
 
+data class QishuiPlayUrlResult(
+    val url: String,
+    val bitrateKbps: Int,
+    val isPreview: Boolean,
+    val streamDurationSec: Double = 0.0
+)
+
 private data class QishuiPlayCandidate(
     val url: String,
     val quality: String,
-    val bitrateKbps: Int
+    val bitrateKbps: Int,
+    val streamDurationSec: Double = 0.0,
+    val explicitPreview: Boolean = false,
+    val fromSharePage: Boolean = false
 )
 
 /**
@@ -85,6 +95,29 @@ class ThirdPartyMusicService(
         private const val QISHUI_UA = "LunaOpenSDK/1.0.10"
         private const val QISHUI_PREFIX = "/api/luna/v1/platform"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        /**
+         * 汽水音乐三层试听识别纯函数（供路由前判定、ExoPlayer STATE_READY 守卫与单元测试共用）
+         */
+        fun isLikelyPreview(
+            streamDurationSec: Double,
+            expectedDurationMs: Long,
+            explicitPreviewFlag: Boolean,
+            fromSharePage: Boolean
+        ): Boolean {
+            if (explicitPreviewFlag) return true
+            if (fromSharePage && streamDurationSec <= 0.0) return true
+            if (expectedDurationMs >= 90_000L && streamDurationSec > 0.0) {
+                val expectedSec = expectedDurationMs / 1000.0
+                if (streamDurationSec < expectedSec * 0.65) return true
+                if (expectedDurationMs >= 120_000L && streamDurationSec <= 65.0) return true
+                return false
+            }
+            if (expectedDurationMs < 90_000L && streamDurationSec in 5.0..65.0) {
+                return true
+            }
+            return false
+        }
         private val QISHUI_CACHE_TTL_MS = TimeUnit.MINUTES.toMillis(8)
         private val SECURE_RANDOM = SecureRandom()
 
@@ -1357,13 +1390,14 @@ class ThirdPartyMusicService(
     }
 
     /**
-     * 获取汽水曲库未加密音频直链（过滤 spade_a / encrypt_info 加密流，支持 Base64 URL 解码与 8 分钟缓存）
+     * 获取汽水曲库未加密音频直链，并返回三层试听识别标记（支持 Base64 URL 解码与 8 分钟缓存）
      */
     suspend fun getQishuiPlayUrl(
         trackId: String,
         preferLossless: Boolean,
-        targetQualityLevel: String = MusicQualityLevel.EXHIGH
-    ): Pair<String, Int>? = withContext(Dispatchers.IO) {
+        targetQualityLevel: String = MusicQualityLevel.EXHIGH,
+        expectedDurationMs: Long = 0L
+    ): QishuiPlayUrlResult? = withContext(Dispatchers.IO) {
         val cleanId = trackId.trim()
         if (cleanId.isBlank()) return@withContext null
 
@@ -1374,13 +1408,28 @@ class ThirdPartyMusicService(
         }
         if (candidates.isEmpty()) return@withContext null
 
-        val sorted = if (preferLossless || MusicQualityLevel.getQualityRank(targetQualityLevel) >= MusicQualityLevel.getQualityRank(MusicQualityLevel.EXHIGH)) {
-            candidates.sortedByDescending { it.bitrateKbps }
-        } else {
-            candidates.sortedBy { it.bitrateKbps }
+        val evaluated = candidates.map { c ->
+            val preview = isLikelyPreview(
+                streamDurationSec = c.streamDurationSec,
+                expectedDurationMs = expectedDurationMs,
+                explicitPreviewFlag = c.explicitPreview,
+                fromSharePage = c.fromSharePage
+            )
+            c to preview
         }
-        val best = sorted.first()
-        best.url to best.bitrateKbps
+
+        val sorted = if (preferLossless || MusicQualityLevel.getQualityRank(targetQualityLevel) >= MusicQualityLevel.getQualityRank(MusicQualityLevel.EXHIGH)) {
+            evaluated.sortedWith(compareBy<Pair<QishuiPlayCandidate, Boolean>> { it.second }.thenByDescending { it.first.bitrateKbps })
+        } else {
+            evaluated.sortedWith(compareBy<Pair<QishuiPlayCandidate, Boolean>> { it.second }.thenBy { it.first.bitrateKbps })
+        }
+        val (best, isPreview) = sorted.first()
+        QishuiPlayUrlResult(
+            url = best.url,
+            bitrateKbps = best.bitrateKbps,
+            isPreview = isPreview,
+            streamDurationSec = best.streamDurationSec
+        )
     }
 
     private suspend fun fetchQishuiPlayCandidates(trackId: String): List<QishuiPlayCandidate> {
@@ -1395,7 +1444,31 @@ class ThirdPartyMusicService(
             return false
         }
 
-        fun collectVideo(el: JsonObject, out: MutableList<QishuiPlayCandidate>) {
+        fun extractDurationSec(obj: JsonObject?): Double {
+            if (obj == null) return 0.0
+            val raw = obj.str("duration").toDoubleOrNull()
+                ?: obj.str("Duration").toDoubleOrNull()
+                ?: obj.long("duration", 0L).takeIf { it > 0L }?.toDouble()
+                ?: 0.0
+            return if (raw > 10_000.0) raw / 1000.0 else raw
+        }
+
+        fun hasExplicitPreviewFlag(obj: JsonObject?): Boolean {
+            if (obj == null) return false
+            return obj.bool("preview", false) ||
+                obj.bool("is_preview", false) ||
+                obj.bool("audition", false) ||
+                obj.bool("is_audition", false) ||
+                obj.int("preview", 0) > 0 ||
+                obj.str("play_type").contains("preview", ignoreCase = true)
+        }
+
+        fun collectVideo(
+            el: JsonObject,
+            out: MutableList<QishuiPlayCandidate>,
+            parentDurationSec: Double = 0.0,
+            parentPreview: Boolean = false
+        ) {
             if (isEncrypted(el)) return
             val rawUrl = el.str("main_url").ifBlank { el.str("MainPlayUrl") }.ifBlank { el.str("url") }
             val url = decodePossibleBase64Url(rawUrl)
@@ -1411,13 +1484,25 @@ class ThirdPartyMusicService(
                 quality.contains("highest") || quality.contains("high") -> 320
                 else -> 192
             }
-            out.add(QishuiPlayCandidate(url, quality, finalKbps))
+            val durSec = extractDurationSec(vm).takeIf { it > 0.0 }
+                ?: extractDurationSec(el).takeIf { it > 0.0 }
+                ?: parentDurationSec
+            val isPrev = parentPreview || hasExplicitPreviewFlag(el) || hasExplicitPreviewFlag(vm)
+            out.add(
+                QishuiPlayCandidate(
+                    url = url,
+                    quality = quality,
+                    bitrateKbps = finalKbps,
+                    streamDurationSec = durSec,
+                    explicitPreview = isPrev,
+                    fromSharePage = false
+                )
+            )
         }
 
         val qishuiJob = kotlinx.coroutines.SupervisorJob()
         val qishuiScope = kotlinx.coroutines.CoroutineScope(qishuiJob + Dispatchers.IO)
         return try {
-            // OpenSDK /media/mget/ 与分享页 SSR 无加密流并发竞速：一旦任一通道拿到未加密直链立即可起播，避免串行等待 2~4 秒
             val sdkDef = qishuiScope.async {
                 val list = mutableListOf<QishuiPlayCandidate>()
                 val body = buildJsonObject {
@@ -1434,19 +1519,27 @@ class ThirdPartyMusicService(
                 val mediaList = root.obj("data")?.arr("media_list") ?: return@async emptyList()
                 val targetTrack = mediaList.firstNotNullOfOrNull { it.asObjOrNull()?.obj("track_entity") }
                     ?: return@async emptyList()
-                val vmInfo = targetTrack.obj("player_info")?.obj("full")?.obj("video_model_info")
-                    ?: return@async emptyList()
+                val playerInfo = targetTrack.obj("player_info")
+                val fullObj = playerInfo?.obj("full")
+                val previewObj = playerInfo?.obj("preview")
+                val activeSlot = fullObj ?: previewObj ?: return@async emptyList()
+                val slotIsPreview = (fullObj == null && previewObj != null) ||
+                    hasExplicitPreviewFlag(activeSlot) ||
+                    hasExplicitPreviewFlag(targetTrack)
+                val vmInfo = activeSlot.obj("video_model_info") ?: return@async emptyList()
+                val parentDur = extractDurationSec(vmInfo).takeIf { it > 0.0 } ?: extractDurationSec(activeSlot)
 
                 vmInfo["video_model"]?.let { vmProp ->
                     val vmRoot = vmProp.asObjOrNull()
                         ?: JsonHelper.parseObjectOrNull(vmProp.primitiveStrOrEmpty())
+                    val modelDur = extractDurationSec(vmRoot).takeIf { it > 0.0 } ?: parentDur
                     vmRoot?.get("video_list")?.let { videoList ->
                         when (videoList) {
                             is JsonArray -> videoList.forEach { item ->
-                                item.asObjOrNull()?.let { collectVideo(it, list) }
+                                item.asObjOrNull()?.let { collectVideo(it, list, modelDur, slotIsPreview) }
                             }
                             is JsonObject -> videoList.values.forEach { item ->
-                                item.asObjOrNull()?.let { collectVideo(it, list) }
+                                item.asObjOrNull()?.let { collectVideo(it, list, modelDur, slotIsPreview) }
                             }
                             else -> Unit
                         }
@@ -1456,11 +1549,11 @@ class ThirdPartyMusicService(
                     val urlPlayerInfo = decodePossibleBase64Url(vmInfo.str("url_player_info"))
                     if (urlPlayerInfo.startsWith("http", ignoreCase = true)) {
                         val playDoc = httpGetJson(urlPlayerInfo, userAgent = QISHUI_UA)
-                        val listEl = playDoc?.obj("Result")?.obj("Data")?.arr("PlayInfoList")
-                            ?: playDoc?.obj("data")?.arr("PlayInfoList")
-                            ?: playDoc?.arr("PlayInfoList")
+                        val dataObj = playDoc?.obj("Result")?.obj("Data") ?: playDoc?.obj("data")
+                        val docDur = extractDurationSec(dataObj).takeIf { it > 0.0 } ?: parentDur
+                        val listEl = dataObj?.arr("PlayInfoList") ?: playDoc?.arr("PlayInfoList")
                         listEl?.forEach { item ->
-                            item.asObjOrNull()?.let { collectVideo(it, list) }
+                            item.asObjOrNull()?.let { collectVideo(it, list, docDur, slotIsPreview) }
                         }
                     }
                 }
@@ -1481,7 +1574,7 @@ class ThirdPartyMusicService(
 
     /**
      * 1:1 对齐 WinUI3 TryGetQishuiSharePlayUrlAsync：
-     * 当 OpenSDK 返回全部为 spade_a/cenc 加密流时，回退汽水分享页 SSR 无加密音频流，避免错配其他平台曲目。
+     * 当 OpenSDK 返回全部为 spade_a/cenc 加密流时，回退汽水分享页 SSR 无加密音频流，并标记 fromSharePage 供试听识别。
      */
     private fun tryGetQishuiSharePlayUrl(trackId: String): QishuiPlayCandidate? {
         val html = httpGetString(
@@ -1494,7 +1587,17 @@ class ThirdPartyMusicService(
         if (awm.bool("encrypt", false)) return null
         val url = awm.str("url").ifBlank { awm.str("main_url") }
         if (!url.startsWith("http", ignoreCase = true)) return null
-        return QishuiPlayCandidate(url, "share", 160)
+        val durRaw = awm.str("duration").toDoubleOrNull() ?: awm.long("duration", 0L).toDouble()
+        val durSec = if (durRaw > 10_000.0) durRaw / 1000.0 else durRaw
+        val explicitPrev = awm.bool("preview", false) || awm.bool("is_preview", false) || awm.bool("audition", false)
+        return QishuiPlayCandidate(
+            url = url,
+            quality = "share",
+            bitrateKbps = 160,
+            streamDurationSec = durSec,
+            explicitPreview = explicitPrev,
+            fromSharePage = true
+        )
     }
 
     private fun extractBalancedJsonAfterMarker(text: String, marker: String): String? {

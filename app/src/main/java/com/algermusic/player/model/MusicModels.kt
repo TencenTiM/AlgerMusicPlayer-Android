@@ -184,7 +184,8 @@ data class ArtistItem(
     val albumSize: Int = 0,
     val mvSize: Int = 0,
     val briefDesc: String = "",
-    val alias: List<String> = emptyList()
+    val alias: List<String> = emptyList(),
+    val qqMid: String? = null
 ) {
     val safePicUrl: String get() = ImageUriHelper.normalize(picUrl)
     val thumbnailUrl: String get() = ImageUriHelper.withNeteaseThumbnail(picUrl, 240)
@@ -200,7 +201,8 @@ data class AlbumItem(
     val publishTime: Long = 0L,
     val size: Int = 0,
     val description: String = "",
-    val artists: List<ArtistItem> = emptyList()
+    val artists: List<ArtistItem> = emptyList(),
+    val qqMid: String? = null
 ) {
     val safePicUrl: String get() = ImageUriHelper.normalize(picUrl)
     val thumbnailUrl: String get() = ImageUriHelper.withNeteaseThumbnail(picUrl, 360)
@@ -258,8 +260,11 @@ data class SongItem(
     val replayGainDb: Float? = null,
     val clipStartMs: Long = 0L,
     val clipEndMs: Long? = null,
-    val cueSheetPath: String? = null
+    val cueSheetPath: String? = null,
+    val cueTrackNumber: Int? = null
 ) {
+    val isCueSplitTrack: Boolean
+        get() = !cueSheetPath.isNullOrBlank() || clipStartMs > 0L || clipEndMs != null
     val numericId: Long get() = id.toLongOrNull() ?: 0L
 
     val isLocalSong: Boolean
@@ -534,4 +539,24 @@ data class CustomPlaylist(
         get() = ImageUriHelper.normalize(coverUrl).ifBlank {
             songs.firstOrNull { it.safePicUrl.isNotBlank() }?.safePicUrl.orEmpty()
         }
+}
+
+@Immutable
+@Serializable
+data class RadioItem(
+    val id: String,
+    val source: String = "netease", // "netease" | "qq"
+    val numericId: Long = 0L,
+    val name: String = "",
+    val picUrl: String = "",
+    val djName: String = "",
+    val category: String = "",
+    val description: String = "",
+    val programCount: Int = 0,
+    val playCount: Long = 0L,
+    val subCount: Long = 0L,
+    val qqRadioId: Int = 0
+) {
+    val safePicUrl: String get() = ImageUriHelper.normalize(picUrl)
+    val thumbnailUrl: String get() = ImageUriHelper.withNeteaseThumbnail(picUrl, 360)
 }

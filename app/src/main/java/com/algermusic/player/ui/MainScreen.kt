@@ -143,6 +143,15 @@ sealed interface SubPage {
     data class ThirdPartyZone(val initialHubMode: String = "imported") : SubPage
     data class ThirdPartyPlaylistDetail(val playlist: PlaylistItem, val forcePlatform: String) : SubPage
     data class CustomPlaylistDetail(val playlistId: String) : SubPage
+    data object NeteasePlaylistPlaza : SubPage
+    data object NeteaseNewSongsPlaza : SubPage
+    data object NeteaseArtistPlaza : SubPage
+    data object NeteaseAlbumPlaza : SubPage
+    data object NeteaseRadioPlaza : SubPage
+    data class NeteaseRadioDetail(val radio: com.algermusic.player.model.RadioItem) : SubPage
+    data class QqArtistDetail(val artist: com.algermusic.player.model.ArtistItem) : SubPage
+    data class QqAlbumDetail(val album: com.algermusic.player.model.AlbumItem) : SubPage
+    data class QqRadioDetail(val radio: com.algermusic.player.model.RadioItem) : SubPage
 }
 
 private data class SubPageEntry(
@@ -163,6 +172,15 @@ fun MainScreen(
     val localHubSourceMode by viewModel.localHubSourceMode.collectAsState()
     val nasLibraryState by viewModel.nasLibrary.collectAsState()
     val detailState by viewModel.detail.collectAsState()
+    val neteasePlaylistPlazaState by viewModel.neteasePlaylistPlaza.collectAsState()
+    val neteaseNewSongsState by viewModel.neteaseNewSongs.collectAsState()
+    val neteaseArtistPlazaState by viewModel.neteaseArtistPlaza.collectAsState()
+    val neteaseAlbumPlazaState by viewModel.neteaseAlbumPlaza.collectAsState()
+    val neteaseRadioPlazaState by viewModel.neteaseRadioPlaza.collectAsState()
+    val neteaseRadioDetailState by viewModel.neteaseRadioDetail.collectAsState()
+    val qqArtistDetailState by viewModel.qqArtistDetail.collectAsState()
+    val qqAlbumDetailState by viewModel.qqAlbumDetail.collectAsState()
+    val qqRadioDetailState by viewModel.qqRadioDetail.collectAsState()
     val authState by viewModel.auth.collectAsState()
     val commentsState by viewModel.comments.collectAsState()
     val favorites by viewModel.favoritesFlow.collectAsState()
@@ -184,6 +202,9 @@ fun MainScreen(
     val remoteControlState by viewModel.remoteControl.collectAsState()
     val nasState by viewModel.nas.collectAsState()
     val appUpdateState by viewModel.appUpdate.collectAsState()
+    val sourceLatencies by viewModel.sourceLatencyMsFlow.collectAsState()
+    val lxScriptLatencies by viewModel.lxScriptLatencyMsFlow.collectAsState()
+    val isProbingLatencies by viewModel.isProbingSourceLatencies.collectAsState()
     val isDarkTheme = LocalIsDarkTheme.current
 
     var currentTab by rememberSaveable { mutableIntStateOf(0) }
@@ -237,6 +258,7 @@ fun MainScreen(
 
     var showQueueSheet by remember { mutableStateOf(false) }
     var showEqSheet by remember { mutableStateOf(false) }
+    var showVocalStemSheet by remember { mutableStateOf(false) }
     var showSleepTimerSheet by remember { mutableStateOf(false) }
     var showLoginDialog by remember { mutableStateOf(false) }
     var showSourceQualitySheet by remember { mutableStateOf(false) }
@@ -356,6 +378,7 @@ fun MainScreen(
     }
     val hasGlassOverlay = showQueueSheet ||
         showEqSheet ||
+        showVocalStemSheet ||
         showSleepTimerSheet ||
         downloadQualityPickerState.isVisible ||
         showSourceQualitySheet ||
@@ -540,6 +563,11 @@ fun MainScreen(
                                         onOpenDailyRecommend = { pushSubPage(SubPage.DailyRecommend) },
                                         onPlayPersonalFm = { viewModel.playPersonalFm() },
                                         onOpenToplists = { pushSubPage(SubPage.Toplists) },
+                                        onOpenPlaylistPlaza = { pushSubPage(SubPage.NeteasePlaylistPlaza) },
+                                        onOpenNewSongsPlaza = { pushSubPage(SubPage.NeteaseNewSongsPlaza) },
+                                        onOpenArtistPlaza = { pushSubPage(SubPage.NeteaseArtistPlaza) },
+                                        onOpenAlbumPlaza = { pushSubPage(SubPage.NeteaseAlbumPlaza) },
+                                        onOpenRadioPlaza = { pushSubPage(SubPage.NeteaseRadioPlaza) },
                                         onOpenQqMusic = { pushSubPage(SubPage.QqMusic) },
                                         onOpenQishuiMusic = {
                                             viewModel.loadQishuiInitial()
@@ -631,6 +659,12 @@ fun MainScreen(
                                             onAddToQueueNext = { viewModel.playerController.addToQueueNext(it) },
                                             onDownloadSong = { song ->
                                                 viewModel.downloadNasSong(song) { msg ->
+                                                    uiScope.launch { snackbarHostState.showSnackbar(msg) }
+                                                }
+                                            },
+                                            onExportCueTrack = { song ->
+                                                uiScope.launch { snackbarHostState.showSnackbar("正在导出无损分轨：${song.name}...") }
+                                                viewModel.exportCueTrackToWav(song) { msg ->
                                                     uiScope.launch { snackbarHostState.showSnackbar(msg) }
                                                 }
                                             }
@@ -1035,6 +1069,24 @@ fun MainScreen(
                             onLoadZone = { viewModel.loadQqZone() },
                             onSelectCategory = { viewModel.selectQqCategory(it) },
                             onSelectBoard = { viewModel.selectQqBoard(it) },
+                            onSelectNewSongArea = { viewModel.loadQqNewSongs(it) },
+                            onSelectArtistFilter = { area, sex -> viewModel.loadQqArtists(area, sex, loadMore = false) },
+                            onLoadMoreArtists = { viewModel.loadQqArtists(loadMore = true) },
+                            onOpenArtist = { artist ->
+                                viewModel.openQqArtistDetail(artist)
+                                pushSubPage(SubPage.QqArtistDetail(artist))
+                            },
+                            onSelectAlbumArea = { viewModel.loadQqAlbums(it, loadMore = false) },
+                            onLoadMoreAlbums = { viewModel.loadQqAlbums(loadMore = true) },
+                            onOpenAlbum = { album ->
+                                viewModel.openQqAlbumDetail(album)
+                                pushSubPage(SubPage.QqAlbumDetail(album))
+                            },
+                            onLoadRadios = { viewModel.loadQqRadios() },
+                            onOpenRadio = { radio ->
+                                viewModel.openQqRadioDetail(radio)
+                                pushSubPage(SubPage.QqRadioDetail(radio))
+                            },
                             onSearchQueryChange = { viewModel.onQqSearchQueryChange(it) },
                             onSearch = { viewModel.searchQqSongs(it) },
                             onOpenPlaylist = { dissId ->
@@ -1051,6 +1103,122 @@ fun MainScreen(
                             onOpenQuickLogin = { pushSubPage(SubPage.QqQuickLogin) },
                             onLoginUinOrCookie = { viewModel.loginQqWithUinOrCookie(it) },
                             onLogout = { viewModel.logoutQq() }
+                        )
+
+                        SubPage.NeteasePlaylistPlaza -> com.algermusic.player.ui.screens.NeteasePlaylistPlazaScreen(
+                            state = neteasePlaylistPlazaState,
+                            onBack = { popSubPage() },
+                            onSelectMode = { mode -> viewModel.loadNeteasePlaylistPlaza(mode = mode, loadMore = false) },
+                            onSelectCategory = { cat -> viewModel.loadNeteasePlaylistPlaza(category = cat, loadMore = false) },
+                            onLoadMore = { viewModel.loadNeteasePlaylistPlaza(loadMore = true) },
+                            onOpenPlaylist = { id ->
+                                viewModel.loadPlaylistDetail(id)
+                                pushSubPage(SubPage.PlaylistDetail(id))
+                            }
+                        )
+
+                        SubPage.NeteaseNewSongsPlaza -> com.algermusic.player.ui.screens.NeteaseNewSongsPlazaScreen(
+                            state = neteaseNewSongsState,
+                            currentSongId = currentSongId,
+                            isPlaying = isPlaying,
+                            isFavorite = isFav,
+                            onBack = { popSubPage() },
+                            onSelectArea = { viewModel.loadNeteaseNewSongs(it) },
+                            onPlaySong = onPlaySongWithAction,
+                            onToggleFavorite = onToggleFavoriteCb,
+                            onAddToQueueNext = onAddToQueueNextCb,
+                            onDownloadSong = onDownloadSongCb,
+                            onSwitchSource = onSwitchSourceForSong,
+                            onShowComments = onShowCommentsCb,
+                            onOpenMv = { mvId -> openMvWithQueue(mvId, emptyList()) }
+                        )
+
+                        SubPage.NeteaseArtistPlaza -> com.algermusic.player.ui.screens.NeteaseArtistPlazaScreen(
+                            state = neteaseArtistPlazaState,
+                            onBack = { popSubPage() },
+                            onSelectArea = { area -> viewModel.loadNeteaseArtists(area = area, loadMore = false) },
+                            onSelectType = { type -> viewModel.loadNeteaseArtists(type = type, loadMore = false) },
+                            onLoadMore = { viewModel.loadNeteaseArtists(loadMore = true) },
+                            onOpenArtist = { id ->
+                                viewModel.loadArtistDetail(id)
+                                pushSubPage(SubPage.ArtistDetail(id))
+                            }
+                        )
+
+                        SubPage.NeteaseAlbumPlaza -> com.algermusic.player.ui.screens.NeteaseAlbumPlazaScreen(
+                            state = neteaseAlbumPlazaState,
+                            onBack = { popSubPage() },
+                            onSelectArea = { area -> viewModel.loadNeteaseAlbums(area = area, loadMore = false) },
+                            onLoadMore = { viewModel.loadNeteaseAlbums(loadMore = true) },
+                            onOpenAlbum = { id ->
+                                viewModel.loadAlbumDetail(id)
+                                pushSubPage(SubPage.AlbumDetail(id))
+                            }
+                        )
+
+                        SubPage.NeteaseRadioPlaza -> com.algermusic.player.ui.screens.NeteaseRadioPlazaScreen(
+                            state = neteaseRadioPlazaState,
+                            onBack = { popSubPage() },
+                            onSelectCategory = { catId -> viewModel.loadNeteaseRadios(categoryId = catId, loadMore = false) },
+                            onLoadMore = { viewModel.loadNeteaseRadios(loadMore = true) },
+                            onOpenRadio = { radio ->
+                                viewModel.openNeteaseRadioDetail(radio)
+                                pushSubPage(SubPage.NeteaseRadioDetail(radio))
+                            }
+                        )
+
+                        is SubPage.NeteaseRadioDetail -> com.algermusic.player.ui.screens.NeteaseRadioDetailScreen(
+                            state = neteaseRadioDetailState,
+                            currentSongId = currentSongId,
+                            isPlaying = isPlaying,
+                            isFavorite = isFav,
+                            onBack = { popSubPage() },
+                            onLoadMore = { viewModel.loadMoreNeteaseRadioPrograms() },
+                            onPlaySong = onPlaySongWithAction,
+                            onToggleFavorite = onToggleFavoriteCb,
+                            onAddToQueueNext = onAddToQueueNextCb,
+                            onDownloadSong = onDownloadSongCb,
+                            onSwitchSource = onSwitchSourceForSong
+                        )
+
+                        is SubPage.QqArtistDetail -> com.algermusic.player.ui.screens.QqArtistDetailScreen(
+                            state = qqArtistDetailState,
+                            currentSongId = currentSongId,
+                            isPlaying = isPlaying,
+                            isFavorite = isFav,
+                            onBack = { popSubPage() },
+                            onPlaySong = onPlaySongWithAction,
+                            onToggleFavorite = onToggleFavoriteCb,
+                            onAddToQueueNext = onAddToQueueNextCb,
+                            onDownloadSong = onDownloadSongCb,
+                            onSwitchSource = onSwitchSourceForSong
+                        )
+
+                        is SubPage.QqAlbumDetail -> com.algermusic.player.ui.screens.QqAlbumDetailScreen(
+                            state = qqAlbumDetailState,
+                            currentSongId = currentSongId,
+                            isPlaying = isPlaying,
+                            isFavorite = isFav,
+                            onBack = { popSubPage() },
+                            onPlaySong = onPlaySongWithAction,
+                            onToggleFavorite = onToggleFavoriteCb,
+                            onAddToQueueNext = onAddToQueueNextCb,
+                            onDownloadSong = onDownloadSongCb,
+                            onSwitchSource = onSwitchSourceForSong
+                        )
+
+                        is SubPage.QqRadioDetail -> com.algermusic.player.ui.screens.QqRadioDetailScreen(
+                            state = qqRadioDetailState,
+                            currentSongId = currentSongId,
+                            isPlaying = isPlaying,
+                            isFavorite = isFav,
+                            onBack = { popSubPage() },
+                            onRefreshBatch = { viewModel.refreshQqRadioSongs() },
+                            onPlaySong = onPlaySongWithAction,
+                            onToggleFavorite = onToggleFavoriteCb,
+                            onAddToQueueNext = onAddToQueueNextCb,
+                            onDownloadSong = onDownloadSongCb,
+                            onSwitchSource = onSwitchSourceForSong
                         )
 
                         SubPage.QishuiMusic -> QishuiMusicScreen(
@@ -1122,6 +1290,7 @@ fun MainScreen(
                             scripts = settings.lxMusicScripts,
                             activeScriptId = settings.activeLxMusicApiId,
                             state = lxScriptsState,
+                            scriptLatencies = lxScriptLatencies,
                             onBack = { popSubPage() },
                             onImportUri = { viewModel.importLxScriptFromUri(it) },
                             onImportUrl = { viewModel.importLxScriptFromUrl(it) },
@@ -1483,6 +1652,7 @@ fun MainScreen(
                                     onDownload = onDownloadSongCb,
                                     onOpenQueue = { showQueueSheet = true },
                                     onOpenEqualizer = { showEqSheet = true },
+                                    onOpenVocalStemMixer = { showVocalStemSheet = true },
                                     onOpenSourceAndQuality = { showSourceQualitySheet = true },
                                     onOpenComments = onShowCommentsCb,
                                     onOpenMv = { mvId -> openMvWithQueue(mvId, emptyList()) },
@@ -1611,7 +1781,18 @@ fun MainScreen(
                         onUpdateAudioEnhancements = { rgEn, rgPre, mono, bal ->
                             viewModel.updateAudioEnhancements(rgEn, rgPre, mono, bal)
                         },
+                        stemConfig = playerState.vocalStemConfig,
+                        onOpenVocalStemMixer = { showVocalStemSheet = true },
                         onDismiss = { showEqSheet = false },
+                        backdrop = activeSheetBackdrop
+                    )
+                }
+
+                if (showVocalStemSheet) {
+                    com.algermusic.player.ui.components.VocalStemMixerBottomSheet(
+                        config = playerState.vocalStemConfig,
+                        onConfigChanged = { viewModel.applyVocalStemConfig(it) },
+                        onDismiss = { showVocalStemSheet = false },
                         backdrop = activeSheetBackdrop
                     )
                 }
@@ -1736,6 +1917,7 @@ fun MainScreen(
                     DownloadQualityBottomSheet(
                         state = downloadQualityPickerState,
                         defaultQualityLevel = settings.musicQuality,
+                        routeHintText = viewModel.buildDownloadRouteHint(downloadQualityPickerState.songs),
                         onSelectQuality = { qualityLevel ->
                             val count = downloadQualityPickerState.songs.size
                             val qualityName = MusicQualityLevel.getShortBadgeName(qualityLevel)
@@ -1777,6 +1959,9 @@ fun MainScreen(
                             viewModel.playerController.probeAvailableQualitiesForCurrentSong(forceRefresh = true)
                         },
                         lxScripts = settings.lxMusicScripts,
+                        sourceLatencies = sourceLatencies,
+                        isProbingLatencies = isProbingLatencies,
+                        onProbeLatencies = { viewModel.probeSourceLatencies() },
                         onSelectQuality = { viewModel.playerController.switchQuality(it) },
                         onSetDefaultQuality = { viewModel.playerController.setDefaultMusicQuality(it) },
                         onSelectPlatform = { viewModel.playerController.switchSource(it) },

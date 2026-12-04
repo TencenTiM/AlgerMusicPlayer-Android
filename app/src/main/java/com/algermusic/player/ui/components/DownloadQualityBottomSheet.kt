@@ -45,6 +45,7 @@ import com.kyant.shapes.UnevenRoundedRectangle
 fun DownloadQualityBottomSheet(
     state: DownloadQualityPickerState,
     defaultQualityLevel: String,
+    routeHintText: String? = null,
     onSelectQuality: (String) -> Unit,
     onDismiss: () -> Unit,
     backdrop: com.kyant.backdrop.Backdrop? = LocalMainBackdrop.current
@@ -94,9 +95,11 @@ fun DownloadQualityBottomSheet(
                         modifier = Modifier.padding(vertical = 6.dp)
                     )
                 }
-                tiers.forEach { tier ->
+                tiers.forEachIndexed { idx, tier ->
+                    val isHighest = idx == 0
                     val isDefault = tier.level.equals(defaultQualityLevel, ignoreCase = true)
                     val downloadable = tier.playableNow || state.isBatch
+                    val highlighted = (isHighest || isDefault) && downloadable
                     val label = MusicQualityLevel.getDisplayName(tier.level)
                     val detailParts = buildList {
                         val kbps = if (tier.bitrateBps >= 1000) tier.bitrateBps / 1000 else tier.bitrateBps
@@ -111,14 +114,14 @@ fun DownloadQualityBottomSheet(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
                             .background(
-                                if (isDefault && downloadable) EmeraldAccent.copy(alpha = 0.10f)
+                                if (highlighted) EmeraldAccent.copy(alpha = if (isHighest) 0.13f else 0.09f)
                                 else MaterialTheme.colorScheme.surfaceContainer
                             )
                             .then(
-                                if (isDefault && downloadable) {
+                                if (highlighted) {
                                     Modifier.border(
-                                        0.8.dp,
-                                        EmeraldAccent.copy(alpha = 0.35f),
+                                        0.9.dp,
+                                        EmeraldAccent.copy(alpha = if (isHighest) 0.45f else 0.30f),
                                         RoundedCornerShape(14.dp)
                                     )
                                 } else Modifier
@@ -142,12 +145,26 @@ fun DownloadQualityBottomSheet(
                                 Text(
                                     text = label,
                                     fontSize = 14.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (isDefault && downloadable) EmeraldAccent
+                                    fontWeight = if (isHighest) FontWeight.Bold else FontWeight.SemiBold,
+                                    color = if (highlighted) EmeraldAccent
                                     else MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                if (isHighest && downloadable) {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = EmeraldAccent
+                                    ) {
+                                        Text(
+                                            text = "最高音质",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
                                 Surface(
                                     shape = RoundedCornerShape(6.dp),
                                     color = if (downloadable) EmeraldAccent.copy(alpha = 0.14f)
@@ -180,6 +197,14 @@ fun DownloadQualityBottomSheet(
                             modifier = Modifier.size(20.dp)
                         )
                     }
+                }
+                if (!routeHintText.isNullOrBlank()) {
+                    Text(
+                        text = routeHintText,
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 6.dp, start = 4.dp, end = 4.dp)
+                    )
                 }
             }
         }

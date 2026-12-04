@@ -119,6 +119,22 @@ data class QqMusicUiState(
     val recommendPlaylists: List<PlaylistItem> = emptyList(),
     val selectedBoardKey: String = "hot",
     val boardSongs: List<SongItem> = emptyList(),
+    val newSongArea: Int = 5,
+    val newSongs: List<SongItem> = emptyList(),
+    val isNewSongsLoading: Boolean = false,
+    val artistArea: Int = -100,
+    val artistSex: Int = -100,
+    val artistPage: Int = 1,
+    val artists: List<ArtistItem> = emptyList(),
+    val isArtistsLoading: Boolean = false,
+    val hasMoreArtists: Boolean = true,
+    val albumArea: Int = 1,
+    val albumPage: Int = 1,
+    val albums: List<AlbumItem> = emptyList(),
+    val isAlbumsLoading: Boolean = false,
+    val hasMoreAlbums: Boolean = true,
+    val radioGroups: List<Pair<String, List<com.algermusic.player.model.RadioItem>>> = emptyList(),
+    val isRadiosLoading: Boolean = false,
     val searchQuery: String = "",
     val searchResults: List<SongItem> = emptyList(),
     val isSearching: Boolean = false,
@@ -129,6 +145,77 @@ data class QqMusicUiState(
     val qrStatusText: String = "",
     val isQrLoading: Boolean = false,
     val errorMessage: String? = null
+)
+
+@Immutable
+data class NeteasePlaylistPlazaUiState(
+    val mode: String = "hot", // "hot" | "highquality"
+    val category: String = "全部",
+    val playlists: List<PlaylistItem> = emptyList(),
+    val isLoading: Boolean = false,
+    val hasMore: Boolean = true,
+    val lastUpdateTime: Long = 0L
+)
+
+@Immutable
+data class NeteaseNewSongsUiState(
+    val areaType: Int = 0,
+    val songs: List<SongItem> = emptyList(),
+    val isLoading: Boolean = false
+)
+
+@Immutable
+data class NeteaseArtistPlazaUiState(
+    val area: Int = -1,
+    val type: Int = -1,
+    val artists: List<ArtistItem> = emptyList(),
+    val isLoading: Boolean = false,
+    val hasMore: Boolean = true
+)
+
+@Immutable
+data class NeteaseAlbumPlazaUiState(
+    val area: String = "ALL",
+    val albums: List<AlbumItem> = emptyList(),
+    val isLoading: Boolean = false,
+    val hasMore: Boolean = true
+)
+
+@Immutable
+data class NeteaseRadioPlazaUiState(
+    val selectedCategoryId: Int = 0,
+    val radios: List<com.algermusic.player.model.RadioItem> = emptyList(),
+    val isLoading: Boolean = false,
+    val hasMore: Boolean = true
+)
+
+@Immutable
+data class NeteaseRadioDetailUiState(
+    val radio: com.algermusic.player.model.RadioItem? = null,
+    val programs: List<SongItem> = emptyList(),
+    val isLoading: Boolean = false,
+    val hasMore: Boolean = false
+)
+
+@Immutable
+data class QqArtistDetailUiState(
+    val artist: ArtistItem? = null,
+    val songs: List<SongItem> = emptyList(),
+    val isLoading: Boolean = false
+)
+
+@Immutable
+data class QqAlbumDetailUiState(
+    val album: AlbumItem? = null,
+    val songs: List<SongItem> = emptyList(),
+    val isLoading: Boolean = false
+)
+
+@Immutable
+data class QqRadioDetailUiState(
+    val radio: com.algermusic.player.model.RadioItem? = null,
+    val songs: List<SongItem> = emptyList(),
+    val isLoading: Boolean = false
 )
 
 @Immutable
@@ -390,6 +477,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _detail = MutableStateFlow(DetailUiState())
     val detail: StateFlow<DetailUiState> = _detail.asStateFlow()
+
+    private val _neteasePlaylistPlaza = MutableStateFlow(NeteasePlaylistPlazaUiState())
+    val neteasePlaylistPlaza: StateFlow<NeteasePlaylistPlazaUiState> = _neteasePlaylistPlaza.asStateFlow()
+
+    private val _neteaseNewSongs = MutableStateFlow(NeteaseNewSongsUiState())
+    val neteaseNewSongs: StateFlow<NeteaseNewSongsUiState> = _neteaseNewSongs.asStateFlow()
+
+    private val _neteaseArtistPlaza = MutableStateFlow(NeteaseArtistPlazaUiState())
+    val neteaseArtistPlaza: StateFlow<NeteaseArtistPlazaUiState> = _neteaseArtistPlaza.asStateFlow()
+
+    private val _neteaseAlbumPlaza = MutableStateFlow(NeteaseAlbumPlazaUiState())
+    val neteaseAlbumPlaza: StateFlow<NeteaseAlbumPlazaUiState> = _neteaseAlbumPlaza.asStateFlow()
+
+    private val _neteaseRadioPlaza = MutableStateFlow(NeteaseRadioPlazaUiState())
+    val neteaseRadioPlaza: StateFlow<NeteaseRadioPlazaUiState> = _neteaseRadioPlaza.asStateFlow()
+
+    private val _neteaseRadioDetail = MutableStateFlow(NeteaseRadioDetailUiState())
+    val neteaseRadioDetail: StateFlow<NeteaseRadioDetailUiState> = _neteaseRadioDetail.asStateFlow()
+
+    private val _qqArtistDetail = MutableStateFlow(QqArtistDetailUiState())
+    val qqArtistDetail: StateFlow<QqArtistDetailUiState> = _qqArtistDetail.asStateFlow()
+
+    private val _qqAlbumDetail = MutableStateFlow(QqAlbumDetailUiState())
+    val qqAlbumDetail: StateFlow<QqAlbumDetailUiState> = _qqAlbumDetail.asStateFlow()
+
+    private val _qqRadioDetail = MutableStateFlow(QqRadioDetailUiState())
+    val qqRadioDetail: StateFlow<QqRadioDetailUiState> = _qqRadioDetail.asStateFlow()
 
     private val _auth = MutableStateFlow(AuthUiState())
     val auth: StateFlow<AuthUiState> = _auth.asStateFlow()
@@ -1967,12 +2081,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _lxScriptsState.update { it.copy(testingScriptId = script.id, statusMessage = null) }
         viewModelScope.launch {
             val res = container.lxScriptHostService.testInitializeScript(script)
+            val latencyMs = container.lxScriptHostService.probeScriptLatency(script)
+            container.unblockService.recordSourceLatency("lx:${script.id}", latencyMs)
             refreshLxScriptCapabilities()
             _lxScriptsState.update { cur ->
+                val latencySuffix = if (latencyMs > 0L) " · ${latencyMs}ms" else " · 测速超时"
                 val msg = res.fold(
                     onSuccess = { (plats, qual) ->
                         val pText = plats.joinToString("/") { LxScriptHostService.formatPlatformDisplayName(it) }
-                        "就绪 · $pText · $qual"
+                        "就绪 · $pText · $qual$latencySuffix"
                     },
                     onFailure = { ex ->
                         "初始化失败: ${ex.message}"
@@ -2831,6 +2948,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ==================== 音源延迟测速 ====================
+
+    val sourceLatencyMsFlow: StateFlow<Map<String, Long>> = container.unblockService.sourceLatencyMs
+    val lxScriptLatencyMsFlow: StateFlow<Map<String, Long>> = container.lxScriptHostService.scriptLatencyMs
+
+    private val _isProbingSourceLatencies = MutableStateFlow(false)
+    val isProbingSourceLatencies: StateFlow<Boolean> = _isProbingSourceLatencies.asStateFlow()
+
+    private var latencyProbeJob: Job? = null
+
+    fun probeSourceLatencies() {
+        if (_isProbingSourceLatencies.value) return
+        latencyProbeJob?.cancel()
+        latencyProbeJob = viewModelScope.launch {
+            _isProbingSourceLatencies.value = true
+            try {
+                container.unblockService.probeAllSourceLatencies(
+                    container.settingsRepository.currentSettings.lxMusicScripts
+                )
+            } finally {
+                _isProbingSourceLatencies.value = false
+            }
+        }
+    }
+
     // ==================== GitHub 应用内检查更新 ====================
 
     private val _appUpdate = MutableStateFlow(AppUpdateUiState())
@@ -3341,5 +3483,300 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 onFailure = { it.message ?: "WebDAV 备份恢复失败" }
             ))
         }
+    }
+
+    // ==================== iOS v1.6.56 同步功能：人声分轨 / CUE 无损分轨导出 / 路线提示 / 网易云全分类广场 / QQ 六大频道 ====================
+
+    fun applyVocalStemConfig(config: com.algermusic.player.model.VocalStemConfig) {
+        container.playerController.applyVocalStemConfig(config)
+    }
+
+    fun buildDownloadRouteHint(songs: List<SongItem>): String {
+        val enableUnblock = container.settingsRepository.currentSettings.enableMusicUnblock
+        if (!enableUnblock) {
+            return "第三方音源自动解灰已关闭 · 仅走官方路线下载"
+        }
+        val isQqTarget = songs.isNotEmpty() && songs.all {
+            it.source.equals("qq", ignoreCase = true) || !it.qqSongMid.isNullOrBlank()
+        }
+        val loggedIn = if (isQqTarget) {
+            container.qqMusicService.hasLoggedInSession()
+        } else {
+            container.apiClient.hasLoggedInCookie()
+        }
+        return if (loggedIn) {
+            "已登录 · 优先走官方会员路线下载（无版权自动解灰）"
+        } else {
+            "未登录 · 默认走第三方音源优先下载"
+        }
+    }
+
+    fun exportCueTrackToWav(song: SongItem, onResult: (String) -> Unit) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                container.cueTrackExporter.exportTrackToLosslessWav(song)
+            }
+            result.fold(
+                onSuccess = { exported ->
+                    scanLocalMusic()
+                    onResult("已导出无损 WAV 分轨：${exported.fileName}")
+                },
+                onFailure = { err ->
+                    onResult("CUE 分轨导出失败：${err.message ?: "未知错误"}")
+                }
+            )
+        }
+    }
+
+    // ---- 网易云全分类广场 ----
+
+    fun loadNeteasePlaylistPlaza(
+        mode: String = _neteasePlaylistPlaza.value.mode,
+        category: String = _neteasePlaylistPlaza.value.category,
+        loadMore: Boolean = false
+    ) {
+        val cur = _neteasePlaylistPlaza.value
+        if (cur.isLoading) return
+        val reset = !loadMore || cur.mode != mode || cur.category != category
+        viewModelScope.launch {
+            _neteasePlaylistPlaza.update {
+                if (reset) {
+                    it.copy(mode = mode, category = category, playlists = emptyList(), isLoading = true, hasMore = true, lastUpdateTime = 0L)
+                } else {
+                    it.copy(isLoading = true)
+                }
+            }
+            if (mode == "highquality") {
+                val before = if (reset) 0L else _neteasePlaylistPlaza.value.lastUpdateTime
+                val (items, lastTime, more) = container.apiClient.getHighQualityPlaylists(category = category, limit = 24, before = before)
+                _neteasePlaylistPlaza.update { state ->
+                    val merged = if (reset) items else (state.playlists + items).distinctBy { it.id }
+                    state.copy(
+                        playlists = merged,
+                        isLoading = false,
+                        hasMore = more && items.isNotEmpty(),
+                        lastUpdateTime = lastTime
+                    )
+                }
+            } else {
+                val offset = if (reset) 0 else _neteasePlaylistPlaza.value.playlists.size
+                val items = container.apiClient.getTopPlaylists(category = category, limit = 30, offset = offset)
+                _neteasePlaylistPlaza.update { state ->
+                    val merged = if (reset) items else (state.playlists + items).distinctBy { it.id }
+                    state.copy(
+                        playlists = merged,
+                        isLoading = false,
+                        hasMore = items.size >= 20
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadNeteaseNewSongs(areaType: Int = _neteaseNewSongs.value.areaType) {
+        viewModelScope.launch {
+            _neteaseNewSongs.update { it.copy(areaType = areaType, isLoading = true) }
+            val songs = container.apiClient.getTopNewSongs(areaId = areaType, limit = 50)
+            _neteaseNewSongs.update { it.copy(songs = songs, isLoading = false) }
+        }
+    }
+
+    fun loadNeteaseArtists(
+        area: Int = _neteaseArtistPlaza.value.area,
+        type: Int = _neteaseArtistPlaza.value.type,
+        loadMore: Boolean = false
+    ) {
+        val cur = _neteaseArtistPlaza.value
+        if (cur.isLoading) return
+        val reset = !loadMore || cur.area != area || cur.type != type
+        viewModelScope.launch {
+            _neteaseArtistPlaza.update {
+                if (reset) it.copy(area = area, type = type, artists = emptyList(), isLoading = true, hasMore = true)
+                else it.copy(isLoading = true)
+            }
+            val offset = if (reset) 0 else _neteaseArtistPlaza.value.artists.size
+            val list = container.apiClient.getArtistsByCategory(area = area, type = type, limit = 30, offset = offset)
+            _neteaseArtistPlaza.update { state ->
+                val merged = if (reset) list else (state.artists + list).distinctBy { it.id }
+                state.copy(artists = merged, isLoading = false, hasMore = list.size >= 20)
+            }
+        }
+    }
+
+    fun loadNeteaseAlbums(
+        area: String = _neteaseAlbumPlaza.value.area,
+        loadMore: Boolean = false
+    ) {
+        val cur = _neteaseAlbumPlaza.value
+        if (cur.isLoading) return
+        val reset = !loadMore || cur.area != area
+        viewModelScope.launch {
+            _neteaseAlbumPlaza.update {
+                if (reset) it.copy(area = area, albums = emptyList(), isLoading = true, hasMore = true)
+                else it.copy(isLoading = true)
+            }
+            val offset = if (reset) 0 else _neteaseAlbumPlaza.value.albums.size
+            val list = container.apiClient.getNewAlbums(area = area, limit = 30, offset = offset)
+            _neteaseAlbumPlaza.update { state ->
+                val merged = if (reset) list else (state.albums + list).distinctBy { it.id }
+                state.copy(albums = merged, isLoading = false, hasMore = list.size >= 20)
+            }
+        }
+    }
+
+    fun loadNeteaseRadios(
+        categoryId: Int = _neteaseRadioPlaza.value.selectedCategoryId,
+        loadMore: Boolean = false
+    ) {
+        val cur = _neteaseRadioPlaza.value
+        if (cur.isLoading) return
+        val reset = !loadMore || cur.selectedCategoryId != categoryId
+        viewModelScope.launch {
+            _neteaseRadioPlaza.update {
+                if (reset) it.copy(selectedCategoryId = categoryId, radios = emptyList(), isLoading = true, hasMore = true)
+                else it.copy(isLoading = true)
+            }
+            val offset = if (reset) 0 else _neteaseRadioPlaza.value.radios.size
+            val list = container.apiClient.getDjRadios(categoryId = categoryId, limit = 24, offset = offset)
+            _neteaseRadioPlaza.update { state ->
+                val merged = if (reset) list else (state.radios + list).distinctBy { it.id }
+                state.copy(radios = merged, isLoading = false, hasMore = list.size >= 16)
+            }
+        }
+    }
+
+    fun openNeteaseRadioDetail(radio: com.algermusic.player.model.RadioItem) {
+        viewModelScope.launch {
+            _neteaseRadioDetail.value = NeteaseRadioDetailUiState(radio = radio, programs = emptyList(), isLoading = true, hasMore = false)
+            val (programs, more) = container.apiClient.getDjRadioPrograms(radioId = radio.numericId, limit = 40, offset = 0)
+            _neteaseRadioDetail.update { it.copy(programs = programs, isLoading = false, hasMore = more) }
+        }
+    }
+
+    fun loadMoreNeteaseRadioPrograms() {
+        val cur = _neteaseRadioDetail.value
+        val radio = cur.radio ?: return
+        if (cur.isLoading || !cur.hasMore) return
+        viewModelScope.launch {
+            _neteaseRadioDetail.update { it.copy(isLoading = true) }
+            val (moreItems, hasMore) = container.apiClient.getDjRadioPrograms(
+                radioId = radio.numericId,
+                limit = 40,
+                offset = cur.programs.size
+            )
+            _neteaseRadioDetail.update { state ->
+                state.copy(
+                    programs = (state.programs + moreItems).distinctBy { it.id },
+                    isLoading = false,
+                    hasMore = hasMore && moreItems.isNotEmpty()
+                )
+            }
+        }
+    }
+
+    // ---- QQ 音乐六大频道与详情页 ----
+
+    fun loadQqNewSongs(areaType: Int = _qqMusic.value.newSongArea) {
+        viewModelScope.launch {
+            _qqMusic.update { it.copy(newSongArea = areaType, isNewSongsLoading = true) }
+            val songs = container.qqMusicService.getNewSongs(areaType)
+            _qqMusic.update { it.copy(newSongs = songs, isNewSongsLoading = false) }
+        }
+    }
+
+    fun loadQqArtists(
+        area: Int = _qqMusic.value.artistArea,
+        sex: Int = _qqMusic.value.artistSex,
+        loadMore: Boolean = false
+    ) {
+        val cur = _qqMusic.value
+        if (cur.isArtistsLoading) return
+        val reset = !loadMore || cur.artistArea != area || cur.artistSex != sex
+        val nextPage = if (reset) 1 else cur.artistPage + 1
+        viewModelScope.launch {
+            _qqMusic.update {
+                if (reset) it.copy(artistArea = area, artistSex = sex, artistPage = 1, artists = emptyList(), isArtistsLoading = true, hasMoreArtists = true)
+                else it.copy(isArtistsLoading = true)
+            }
+            val list = container.qqMusicService.getArtistsByCategory(area = area, sex = sex, page = nextPage, pageSize = 30)
+            _qqMusic.update { state ->
+                val merged = if (reset) list else (state.artists + list).distinctBy { it.qqMid ?: it.id.toString() }
+                state.copy(
+                    artistPage = nextPage,
+                    artists = merged,
+                    isArtistsLoading = false,
+                    hasMoreArtists = list.size >= 20
+                )
+            }
+        }
+    }
+
+    fun loadQqAlbums(
+        area: Int = _qqMusic.value.albumArea,
+        loadMore: Boolean = false
+    ) {
+        val cur = _qqMusic.value
+        if (cur.isAlbumsLoading) return
+        val reset = !loadMore || cur.albumArea != area
+        val nextPage = if (reset) 1 else cur.albumPage + 1
+        viewModelScope.launch {
+            _qqMusic.update {
+                if (reset) it.copy(albumArea = area, albumPage = 1, albums = emptyList(), isAlbumsLoading = true, hasMoreAlbums = true)
+                else it.copy(isAlbumsLoading = true)
+            }
+            val list = container.qqMusicService.getNewAlbums(area = area, page = nextPage, pageSize = 24)
+            _qqMusic.update { state ->
+                val merged = if (reset) list else (state.albums + list).distinctBy { it.qqMid ?: it.id.toString() }
+                state.copy(
+                    albumPage = nextPage,
+                    albums = merged,
+                    isAlbumsLoading = false,
+                    hasMoreAlbums = list.size >= 16
+                )
+            }
+        }
+    }
+
+    fun loadQqRadios(force: Boolean = false) {
+        val cur = _qqMusic.value
+        if (cur.isRadiosLoading) return
+        if (!force && cur.radioGroups.isNotEmpty()) return
+        viewModelScope.launch {
+            _qqMusic.update { it.copy(isRadiosLoading = true) }
+            val groups = container.qqMusicService.getRadioGroups()
+            _qqMusic.update { it.copy(radioGroups = groups, isRadiosLoading = false) }
+        }
+    }
+
+    fun openQqArtistDetail(artist: ArtistItem) {
+        viewModelScope.launch {
+            _qqArtistDetail.value = QqArtistDetailUiState(artist = artist, songs = emptyList(), isLoading = true)
+            val songs = container.qqMusicService.getArtistSongs(
+                singerMid = artist.qqMid.orEmpty(),
+                artistName = artist.name
+            )
+            _qqArtistDetail.update { it.copy(songs = songs, isLoading = false) }
+        }
+    }
+
+    fun openQqAlbumDetail(album: AlbumItem) {
+        viewModelScope.launch {
+            _qqAlbumDetail.value = QqAlbumDetailUiState(album = album, songs = emptyList(), isLoading = true)
+            val songs = container.qqMusicService.getAlbumSongs(album.qqMid.orEmpty())
+            _qqAlbumDetail.update { it.copy(songs = songs, isLoading = false) }
+        }
+    }
+
+    fun openQqRadioDetail(radio: com.algermusic.player.model.RadioItem) {
+        viewModelScope.launch {
+            _qqRadioDetail.value = QqRadioDetailUiState(radio = radio, songs = emptyList(), isLoading = true)
+            val songs = container.qqMusicService.getRadioSongs(radio.qqRadioId)
+            _qqRadioDetail.update { it.copy(songs = songs, isLoading = false) }
+        }
+    }
+
+    fun refreshQqRadioSongs() {
+        val radio = _qqRadioDetail.value.radio ?: return
+        openQqRadioDetail(radio)
     }
 }

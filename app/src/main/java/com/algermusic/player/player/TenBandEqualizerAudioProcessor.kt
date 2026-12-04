@@ -7,6 +7,7 @@ import androidx.media3.common.audio.AudioProcessor.UnhandledAudioFormatException
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import com.algermusic.player.model.EqualizerConfig
+import com.algermusic.player.model.VocalStemConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,10 +34,17 @@ class TenBandEqualizerAudioProcessor : BaseAudioProcessor() {
         val replayGainLinear: Float = 1.0f,
         val monoAudio: Boolean = false,
         val leftGain: Float = 1.0f,
-        val rightGain: Float = 1.0f
+        val rightGain: Float = 1.0f,
+        val stemEnabled: Boolean = false,
+        val vocalGain: Float = 1.0f,
+        val accompanimentGain: Float = 1.0f
     ) {
+        val stemActive: Boolean
+            get() = stemEnabled && (abs(vocalGain - 1.0f) > 0.02f || abs(accompanimentGain - 1.0f) > 0.02f)
+
         val hasAnyEffect: Boolean
             get() = enabled ||
+                stemActive ||
                 abs(replayGainLinear - 1.0f) > 0.001f ||
                 monoAudio ||
                 abs(leftGain - 1.0f) > 0.001f ||
@@ -82,6 +90,48 @@ class TenBandEqualizerAudioProcessor : BaseAudioProcessor() {
             a2 = rawA2 / rawA0
         }
 
+        fun configureLowPass(sampleRate: Int, cutoffFreq: Float, q: Float = 0.7071f) {
+            val safeFreq = cutoffFreq.coerceIn(20f, sampleRate * 0.45f).toDouble()
+            val w0 = 2.0 * PI * safeFreq / sampleRate.toDouble()
+            val cosW0 = cos(w0)
+            val sinW0 = sin(w0)
+            val alpha = sinW0 / (2.0 * q.toDouble())
+
+            val rawB0 = (1.0 - cosW0) * 0.5
+            val rawB1 = 1.0 - cosW0
+            val rawB2 = (1.0 - cosW0) * 0.5
+            val rawA0 = 1.0 + alpha
+            val rawA1 = -2.0 * cosW0
+            val rawA2 = 1.0 - alpha
+
+            b0 = rawB0 / rawA0
+            b1 = rawB1 / rawA0
+            b2 = rawB2 / rawA0
+            a1 = rawA1 / rawA0
+            a2 = rawA2 / rawA0
+        }
+
+        fun configureHighPass(sampleRate: Int, cutoffFreq: Float, q: Float = 0.7071f) {
+            val safeFreq = cutoffFreq.coerceIn(20f, sampleRate * 0.45f).toDouble()
+            val w0 = 2.0 * PI * safeFreq / sampleRate.toDouble()
+            val cosW0 = cos(w0)
+            val sinW0 = sin(w0)
+            val alpha = sinW0 / (2.0 * q.toDouble())
+
+            val rawB0 = (1.0 + cosW0) * 0.5
+            val rawB1 = -(1.0 + cosW0)
+            val rawB2 = (1.0 + cosW0) * 0.5
+            val rawA0 = 1.0 + alpha
+            val rawA1 = -2.0 * cosW0
+            val rawA2 = 1.0 - alpha
+
+            b0 = rawB0 / rawA0
+            b1 = rawB1 / rawA0
+            b2 = rawB2 / rawA0
+            a1 = rawA1 / rawA0
+            a2 = rawA2 / rawA0
+        }
+
         fun process(input: Float): Float {
             val x = input.toDouble()
             var y = b0 * x + z1
@@ -115,6 +165,9 @@ class TenBandEqualizerAudioProcessor : BaseAudioProcessor() {
 
     private var appliedVersion = -1L
     private var filters: Array<Array<BiQuadFilter>> = emptyArray()
+    private val stemLowPassFilter = BiQuadFilter()
+    private val stemHighPassFilter = BiQuadFilter()
+    private var stemConfiguredSampleRate = -1
 
     private val _peakLevel = MutableStateFlow(0f)
     val peakLevel: StateFlow<Float> = _peakLevel.asStateFlow()
@@ -163,6 +216,18 @@ class TenBandEqualizerAudioProcessor : BaseAudioProcessor() {
         )
     }
 
+    /**
+     * 实时更新人声 / 伴奏分轨参数（中置频段分离 DSP，热生效）。
+     */
+    fun applyStemConfig(config: VocalStemConfig) {
+        val prev = snapshot
+        snapshot = prev.copy(
+            stemEnabled = config.isEnabled,
+            vocalGain = config.vocalGain.coerceIn(0f, 1.5f),
+            accompanimentGain = config.accompanimentGain.coerceIn(0f, 1.5f)
+        )
+    }
+
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
         val encoding = inputAudioFormat.encoding
         if (encoding != C.ENCODING_PCM_16BIT && encoding != C.ENCODING_PCM_FLOAT) {
@@ -179,6 +244,8 @@ class TenBandEqualizerAudioProcessor : BaseAudioProcessor() {
         for (chFilters in filters) {
             for (f in chFilters) f.resetState()
         }
+        stemLowPassFilter.resetState()
+        stemHighPassFilter.resetState()
         smoothedPeak = 0f
         _peakLevel.value = 0f
     }
@@ -186,6 +253,9 @@ class TenBandEqualizerAudioProcessor : BaseAudioProcessor() {
     override fun onReset() {
         filters = emptyArray()
         appliedVersion = -1L
+        stemConfiguredSampleRate = -1
+        stemLowPassFilter.resetState()
+        stemHighPassFilter.resetState()
         smoothedPeak = 0f
         _peakLevel.value = 0f
     }
@@ -213,18 +283,44 @@ class TenBandEqualizerAudioProcessor : BaseAudioProcessor() {
         var maxAbs = 0f
         val rgLinear = currentSnap.replayGainLinear
         val monoDownmix = currentSnap.monoAudio && channels == 2
+        val stemActive = currentSnap.stemActive && channels == 2
+        val vocalG = currentSnap.vocalGain
+        val accompG = currentSnap.accompanimentGain
         val leftBal = currentSnap.leftGain
         val rightBal = currentSnap.rightGain
+
+        if (stemActive && stemConfiguredSampleRate != format.sampleRate && format.sampleRate > 0) {
+            stemLowPassFilter.configureLowPass(format.sampleRate, 220f, 0.7071f)
+            stemHighPassFilter.configureHighPass(format.sampleRate, 6500f, 0.7071f)
+            stemLowPassFilter.resetState()
+            stemHighPassFilter.resetState()
+            stemConfiguredSampleRate = format.sampleRate
+        }
 
         if (encoding == C.ENCODING_PCM_16BIT) {
             val frameBytes = channels * 2
             while (inputBuffer.remaining() >= frameBytes) {
-                if (monoDownmix) {
-                    val lRaw = inputBuffer.getShort() / 32768f
-                    val rRaw = inputBuffer.getShort() / 32768f
-                    val mono = (lRaw + rRaw) * 0.5f
-                    var l = mono * rgLinear
-                    var r = mono * rgLinear
+                if (channels == 2 && (monoDownmix || stemActive)) {
+                    var l = inputBuffer.getShort() / 32768f
+                    var r = inputBuffer.getShort() / 32768f
+                    if (stemActive) {
+                        val mid = (l + r) * 0.5f
+                        val side = (l - r) * 0.5f
+                        val midLow = stemLowPassFilter.process(mid)
+                        val midHigh = stemHighPassFilter.process(mid)
+                        val midVocal = mid - midLow - midHigh
+                        val midOut = midVocal * vocalG + (midLow + midHigh) * accompG
+                        val sideOut = side * accompG
+                        l = midOut + sideOut
+                        r = midOut - sideOut
+                    }
+                    if (monoDownmix) {
+                        val mono = (l + r) * 0.5f
+                        l = mono
+                        r = mono
+                    }
+                    l *= rgLinear
+                    r *= rgLinear
                     if (currentSnap.enabled) {
                         l = processSampleThroughEq(l, 0, currentSnap.preampLinear)
                         r = processSampleThroughEq(r, 1, currentSnap.preampLinear)
@@ -256,12 +352,27 @@ class TenBandEqualizerAudioProcessor : BaseAudioProcessor() {
         } else if (encoding == C.ENCODING_PCM_FLOAT) {
             val frameBytes = channels * 4
             while (inputBuffer.remaining() >= frameBytes) {
-                if (monoDownmix) {
-                    val lRaw = inputBuffer.getFloat()
-                    val rRaw = inputBuffer.getFloat()
-                    val mono = (lRaw + rRaw) * 0.5f
-                    var l = mono * rgLinear
-                    var r = mono * rgLinear
+                if (channels == 2 && (monoDownmix || stemActive)) {
+                    var l = inputBuffer.getFloat()
+                    var r = inputBuffer.getFloat()
+                    if (stemActive) {
+                        val mid = (l + r) * 0.5f
+                        val side = (l - r) * 0.5f
+                        val midLow = stemLowPassFilter.process(mid)
+                        val midHigh = stemHighPassFilter.process(mid)
+                        val midVocal = mid - midLow - midHigh
+                        val midOut = midVocal * vocalG + (midLow + midHigh) * accompG
+                        val sideOut = side * accompG
+                        l = midOut + sideOut
+                        r = midOut - sideOut
+                    }
+                    if (monoDownmix) {
+                        val mono = (l + r) * 0.5f
+                        l = mono
+                        r = mono
+                    }
+                    l *= rgLinear
+                    r *= rgLinear
                     if (currentSnap.enabled) {
                         l = processSampleThroughEq(l, 0, currentSnap.preampLinear)
                         r = processSampleThroughEq(r, 1, currentSnap.preampLinear)

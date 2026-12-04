@@ -57,6 +57,9 @@ fun SourceAndQualitySheet(
     isProbingQualities: Boolean = false,
     onRefreshQualities: () -> Unit = {},
     lxScripts: List<LxScriptItem> = emptyList(),
+    sourceLatencies: Map<String, Long> = emptyMap(),
+    isProbingLatencies: Boolean = false,
+    onProbeLatencies: () -> Unit = {},
     onSelectQuality: (String) -> Unit,
     onSetDefaultQuality: ((String) -> Unit)? = null,
     onSelectPlatform: (String?) -> Unit,
@@ -72,6 +75,12 @@ fun SourceAndQualitySheet(
     LaunchedEffect(currentSong?.id) {
         if (currentSong != null) {
             onRefreshQualities()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (sourceLatencies.isEmpty() && !isProbingLatencies) {
+            onProbeLatencies()
         }
     }
 
@@ -224,7 +233,36 @@ fun SourceAndQualitySheet(
                 color = MaterialTheme.colorScheme.outlineVariant
             )
 
-            AlgerSectionHeader(title = "默认播放音源", subtitle = "多平台 / 落雪 JS · 切歌保持生效")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    AlgerSectionHeader(title = "默认播放音源", subtitle = "多平台 / 落雪 JS · 切歌保持生效")
+                }
+                if (isProbingLatencies) {
+                    CircularProgressIndicator(
+                        modifier = Modifier
+                            .padding(end = 10.dp)
+                            .size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = EmeraldAccent
+                    )
+                } else {
+                    IconButton(
+                        onClick = onProbeLatencies,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = "重新测速",
+                            tint = EmeraldAccent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
             platformOptions.forEach { (key, label) ->
                 val selected = (currentPlatform == null && key == null) ||
                     (currentPlatform != null && key != null && currentPlatform.equals(key, ignoreCase = true))
@@ -233,9 +271,26 @@ fun SourceAndQualitySheet(
                     "netease" -> "默认优先走网易云官方直连，遇灰歌/无版权自动解灰"
                     else -> null
                 }
+                val latencyMs = key?.let { sourceLatencies[it.lowercase()] }
+                val latencyLabel = when {
+                    key == null -> null
+                    latencyMs != null && latencyMs > 0L -> "${latencyMs}ms"
+                    latencyMs != null && latencyMs < 0L -> "超时"
+                    isProbingLatencies -> "测速中"
+                    else -> null
+                }
+                val latencyColor = when {
+                    latencyMs == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                    latencyMs < 0L -> Color(0xFFEF4444)
+                    latencyMs < 350L -> EmeraldAccent
+                    latencyMs < 1000L -> Color(0xFFF59E0B)
+                    else -> Color(0xFFEF4444)
+                }
                 SheetSelectableRow(
                     label = label,
                     subtitle = sourceHint,
+                    trailingLatencyText = latencyLabel,
+                    trailingLatencyColor = latencyColor,
                     selected = selected,
                     onClick = {
                         onSelectPlatform(key)
@@ -267,6 +322,8 @@ private fun SheetSelectableRow(
     subtitle: String? = null,
     badgeText: String? = null,
     badgeColor: Color = EmeraldAccent,
+    trailingLatencyText: String? = null,
+    trailingLatencyColor: Color = EmeraldAccent,
     selected: Boolean,
     dimmed: Boolean = false,
     onClick: () -> Unit
@@ -316,6 +373,21 @@ private fun SheetSelectableRow(
                     text = subtitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        if (!trailingLatencyText.isNullOrBlank()) {
+            Spacer(modifier = Modifier.width(8.dp))
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = trailingLatencyColor.copy(alpha = 0.14f)
+            ) {
+                Text(
+                    text = trailingLatencyText,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = trailingLatencyColor,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                 )
             }
         }

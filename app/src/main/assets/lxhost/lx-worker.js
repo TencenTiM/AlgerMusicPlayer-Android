@@ -10807,6 +10807,31 @@ self.window=self;self.global=self;
     const g = globalThis;
     if (!g.window) g.window = g;
     if (!g.global) g.global = g;
+    if (!g.process) {
+      g.process = { env: {}, version: "v18.18.0", platform: "win32" };
+    }
+    if (!g.Buffer) {
+      g.Buffer = {
+        from: (data, encoding) => toLxBuffer(toBytes(data, encoding)),
+        alloc: (size, fill = 0) => {
+          const b = new Uint8Array(size);
+          if (fill) b.fill(typeof fill === "number" ? fill : 0);
+          return toLxBuffer(b);
+        },
+        isBuffer: (v) => v instanceof Uint8Array,
+        concat: (list) => {
+          const total = list.reduce((acc, item) => acc + (item ? item.length : 0), 0);
+          const out = new Uint8Array(total);
+          let off = 0;
+          for (const item of list) {
+            if (!item) continue;
+            out.set(item, off);
+            off += item.length;
+          }
+          return toLxBuffer(out);
+        }
+      };
+    }
   };
   var hardenGlobalScope = () => {
     const blockedKeys = [
@@ -10828,11 +10853,11 @@ self.window=self;self.global=self;
   };
   var createLxApi = (scriptInfo) => {
     return {
-      version: "2.8.0",
+      version: "2.0.0",
       env: "desktop",
       appInfo: {
-        version: "2.8.0",
-        versionNum: 208,
+        version: "2.10.0",
+        versionNum: 210,
         locale: "zh-cn"
       },
       currentScriptInfo: scriptInfo,
@@ -10845,6 +10870,7 @@ self.window=self;self.global=self;
         if (eventName === "request") {
           requestHandler = handler;
         }
+        return Promise.resolve();
       },
       send: (eventName, data) => {
         if (eventName === "inited") {
@@ -10855,15 +10881,23 @@ self.window=self;self.global=self;
         } else if (eventName === "updateAlert") {
           postLog("info", "[LxScript][updateAlert]", data);
         }
+        return Promise.resolve();
       },
       request: (url, options, callback) => {
+        if (typeof options === "function") {
+          callback = options;
+          options = {};
+        }
+        const safeOptions = options && typeof options === "object" ? options : {};
         const requestId = `wreq_${Date.now()}_${requestCounter++}`;
-        pendingHttpCallbacks.set(requestId, callback);
+        if (typeof callback === "function") {
+          pendingHttpCallbacks.set(requestId, callback);
+        }
         postToHost({
           type: "http-request",
           requestId,
-          url,
-          options
+          url: String(url || ""),
+          options: safeOptions
         });
         return () => {
           pendingHttpCallbacks.delete(requestId);
@@ -10872,7 +10906,7 @@ self.window=self;self.global=self;
       utils: {
         buffer: {
           from: (data, encoding) => toLxBuffer(toBytes(data, encoding)),
-          bufToString: (buffer, encoding) => bytesToString(buffer, encoding)
+          bufToString: (buffer, encoding) => bytesToString(buffer, encoding || "utf8")
         },
         crypto: {
           md5,
@@ -10958,12 +10992,18 @@ self.window=self;self.global=self;
     hardenGlobalScope();
     exposeNodeLikeGlobals();
     globalThis.lx = createLxApi(scriptInfo);
-    const sandboxScript = `
-    const globalThisRef = globalThis;
-    const lx = globalThis.lx;
-    ${script}
-    export {};
-  `;
+    // 优先以经典脚本模式执行（兼容 const lx = globalThis.lx / 非严格模式 / 顶层 this），
+    // 若脚本包含 ESM 语法或顶层 await 导致 SyntaxError，再自动回退到动态 import()
+    try {
+      const runner = new Function(script);
+      await runner.call(globalThis);
+      return;
+    } catch (syncErr) {
+      if (!(syncErr instanceof SyntaxError)) {
+        throw syncErr;
+      }
+    }
+    const sandboxScript = `${script}\nexport {};\n`;
     const scriptUrl = URL.createObjectURL(
       new Blob([sandboxScript], {
         type: "text/javascript"

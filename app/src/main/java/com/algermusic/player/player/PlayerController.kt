@@ -22,6 +22,7 @@ import com.algermusic.player.data.lyric.LyricService
 import com.algermusic.player.data.unblock.UnblockMusicService
 import com.algermusic.player.model.AudioFormatSupport
 import com.algermusic.player.model.EqualizerConfig
+import com.algermusic.player.model.VocalStemConfig
 import com.algermusic.player.model.MusicQualityLevel
 import com.algermusic.player.model.ParsedLyric
 import com.algermusic.player.model.PlayMode
@@ -75,6 +76,7 @@ data class PlayerUiState(
     val showRomaji: Boolean = false,
     val statusMessage: String? = null,
     val equalizerConfig: EqualizerConfig = EqualizerConfig(),
+    val vocalStemConfig: VocalStemConfig = VocalStemConfig(),
     val activeForcePlatform: String? = null,
     val availableQualityTiers: List<SongQualityTier> = emptyList(),
     val isProbingQualities: Boolean = false
@@ -97,6 +99,63 @@ class PlayerController(
         private const val PREFETCH_TTL_MS = 10 * 60_000L
         const val SLEEP_TIMER_AFTER_CURRENT_SONG = -1
         const val SLEEP_TIMER_AFTER_SONG_SENTINEL_MS = -1L
+
+        /**
+         * 登录态智能路由纯决策函数（网易云 / QQ 音乐独立判断）：
+         * - 未登录某平台且开启自动解灰 → 优先走第三方多源（跳过游客 128k / 30s 试听）
+         * - 已登录某平台 → 优先走该平台官方会员路线（不让第三方盲竞速覆盖）
+         */
+        internal fun shouldPreferThirdPartyBeforeOfficial(
+            isNeteaseSong: Boolean,
+            isNeteaseLoggedIn: Boolean,
+            isQqSong: Boolean,
+            isQqLoggedIn: Boolean,
+            enableAutoUnblock: Boolean,
+            forcePlatform: String?
+        ): Boolean {
+            if (!enableAutoUnblock) return false
+            if (forcePlatform.equals("netease", ignoreCase = true)) return false
+            if (isNeteaseSong && !isNeteaseLoggedIn) return true
+            if (isQqSong && !isQqLoggedIn) return true
+            return false
+        }
+
+        /**
+         * 下载音质档位严格降序去重，并按自动解灰状态统一可点击标记（最高音质永远排在第 1 位）
+         */
+        internal fun sortAndNormalizeDownloadTiers(
+            tiers: List<SongQualityTier>,
+            enableAutoUnblock: Boolean,
+            effectiveMaxRank: Int = MusicQualityLevel.getQualityRank(MusicQualityLevel.STANDARD)
+        ): List<SongQualityTier> {
+            val base = if (tiers.isEmpty()) {
+                listOf(
+                    SongQualityTier(MusicQualityLevel.HIRES, 1_800_000, 0L, 96000, playableNow = enableAutoUnblock),
+                    SongQualityTier(MusicQualityLevel.LOSSLESS, 999_000, 0L, 44100, playableNow = enableAutoUnblock),
+                    SongQualityTier(MusicQualityLevel.EXHIGH, 320_000, 0L, 44100, playableNow = true),
+                    SongQualityTier(MusicQualityLevel.STANDARD, 128_000, 0L, 44100, playableNow = true)
+                )
+            } else {
+                tiers
+            }
+            val dedup = linkedMapOf<String, SongQualityTier>()
+            for (tier in base) {
+                val key = tier.level.trim().lowercase()
+                if (key.isBlank()) continue
+                val existing = dedup[key]
+                val rank = MusicQualityLevel.getQualityRank(key)
+                val playable = if (enableAutoUnblock) true else (tier.playableNow || rank <= effectiveMaxRank)
+                val normalized = tier.copy(level = key, playableNow = playable)
+                if (existing == null ||
+                    normalized.sizeBytes > existing.sizeBytes ||
+                    normalized.bitrateBps > existing.bitrateBps ||
+                    (normalized.playableNow && !existing.playableNow)
+                ) {
+                    dedup[key] = normalized
+                }
+            }
+            return dedup.values.sortedByDescending { MusicQualityLevel.getQualityRank(it.level) }
+        }
     }
 
     private data class CachedStream(
@@ -128,6 +187,8 @@ class PlayerController(
     private var positionTickerJob: Job? = null
     private var crossfadeJob: Job? = null
     private var crossfadeTriggeredForSongId: String? = null
+    private var qishuiPreviewGuardJob: Job? = null
+    private var qishuiUpgradedSongId: String? = null
     private var sleepTimerJob: Job? = null
     private var lastSleepEndTimeMs: Long? = null
     private var suppressAutoAdvance = false
@@ -145,6 +206,7 @@ class PlayerController(
     suspend fun initialize() {
         val settings = settingsRepo.currentSettings
         eqProcessor.applyConfig(settings.equalizer)
+        eqProcessor.applyStemConfig(settings.stemSeparation)
         val savedQueue = settingsRepo.loadSavedQueue()
         val restoredSong = settings.lastPlayedSong ?: savedQueue.firstOrNull()
         applyCurrentAudioEnhancements(restoredSong)
@@ -167,6 +229,7 @@ class PlayerController(
                 showTranslation = if (settings.showTranslationExplicitlySet) settings.showTranslation else false,
                 showRomaji = settings.showRomaji,
                 equalizerConfig = settings.equalizer,
+                vocalStemConfig = settings.stemSeparation,
                 activeForcePlatform = settings.preferredMusicSource?.takeIf {
                     it.isNotBlank() && !it.equals("auto", ignoreCase = true)
                 },
@@ -238,6 +301,9 @@ class PlayerController(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 val buffering = playbackState == Player.STATE_BUFFERING
                 _uiState.update { it.copy(isBuffering = buffering) }
+                if (playbackState == Player.STATE_READY) {
+                    checkQishuiRuntimePreviewGuard(controller)
+                }
                 if (playbackState == Player.STATE_ENDED && !suppressAutoAdvance) {
                     onSongEndedNaturally()
                 }
@@ -247,6 +313,49 @@ class PlayerController(
                 handlePlaybackErrorWithFallback(error)
             }
         })
+    }
+
+    private fun checkQishuiRuntimePreviewGuard(controller: MediaController) {
+        val state = _uiState.value
+        val song = state.currentSong ?: return
+        if (!song.source.equals("qishui", ignoreCase = true)) return
+        if (!song.resolvedPlatform.equals("qishui", ignoreCase = true)) return
+        if (state.activeForcePlatform != null) return
+        val settings = settingsRepo.currentSettings
+        if (!settings.enableMusicUnblock) return
+        if (qishuiUpgradedSongId == song.id) return
+
+        val actualDurationMs = controller.duration
+        if (actualDurationMs <= 0L) return
+        val isPreview = ThirdPartyMusicService.isLikelyPreview(
+            streamDurationSec = actualDurationMs / 1000.0,
+            expectedDurationMs = song.durationMs,
+            explicitPreviewFlag = false,
+            fromSharePage = false
+        )
+        if (!isPreview) return
+
+        qishuiUpgradedSongId = song.id
+        qishuiPreviewGuardJob?.cancel()
+        qishuiPreviewGuardJob = scope.launch {
+            val targetQuality = settings.musicQuality
+            val preferLossless = MusicQualityLevel.getQualityRank(targetQuality) >=
+                MusicQualityLevel.getQualityRank(MusicQualityLevel.LOSSLESS)
+            val fullStream = withContext(Dispatchers.IO) {
+                unblockService.matchAudioUrl(
+                    song = song,
+                    preferLossless = preferLossless,
+                    targetQualityLevel = targetQuality,
+                    allowFastStart = false
+                )
+            } ?: return@launch
+            if (_uiState.value.currentSong?.id != song.id) return@launch
+            val kbps = fullStream.bitrateKbps
+            val level = MusicQualityLevel.inferActualQualityLevel(null, fullStream.url, kbps, fullStream.sizeBytes)
+            val badge = MusicQualityLevel.formatActualQualityBadge(level, null, kbps, targetQuality)
+            applyUpgradedStream(song, fullStream.url, fullStream.platform, kbps, fullStream.sizeBytes, level, badge)
+            _uiState.update { it.copy(statusMessage = "已自动切换第三方完整版") }
+        }
     }
 
     private fun handlePlaybackErrorWithFallback(error: PlaybackException) {
@@ -596,19 +705,20 @@ class PlayerController(
                 }
             }
 
-            // 5. 若是 B站音频或兜底无元数据，给出标准可用档位
+            // 5. 若是 B站音频或兜底无元数据，给出标准可用档位（最高音质排第一位）
+            val settings = settingsRepo.currentSettings
             if (map.isEmpty()) {
                 if (song.source.equals("bilibili", ignoreCase = true)) {
                     map[MusicQualityLevel.EXHIGH] = SongQualityTier(MusicQualityLevel.EXHIGH, 192_000, 0L, 44100, playableNow = true)
                 } else {
-                    map[MusicQualityLevel.STANDARD] = SongQualityTier(MusicQualityLevel.STANDARD, 128_000, 0L, 44100)
-                    map[MusicQualityLevel.EXHIGH] = SongQualityTier(MusicQualityLevel.EXHIGH, 320_000, 0L, 44100)
-                    map[MusicQualityLevel.LOSSLESS] = SongQualityTier(MusicQualityLevel.LOSSLESS, 999_000, 0L, 44100)
+                    map[MusicQualityLevel.HIRES] = SongQualityTier(MusicQualityLevel.HIRES, 1_800_000, 0L, 96000, playableNow = settings.enableMusicUnblock)
+                    map[MusicQualityLevel.LOSSLESS] = SongQualityTier(MusicQualityLevel.LOSSLESS, 999_000, 0L, 44100, playableNow = settings.enableMusicUnblock)
+                    map[MusicQualityLevel.EXHIGH] = SongQualityTier(MusicQualityLevel.EXHIGH, 320_000, 0L, 44100, playableNow = true)
+                    map[MusicQualityLevel.STANDARD] = SongQualityTier(MusicQualityLevel.STANDARD, 128_000, 0L, 44100, playableNow = true)
                 }
             }
 
-            // 6. 结合当前账号与解灰能力计算实际可下载上限
-            val settings = settingsRepo.currentSettings
+            // 6. 结合当前账号与解灰能力计算实际可下载上限（开启自动解灰时不灰显锁定无损/高品）
             var effectiveMaxRank = MusicQualityLevel.getQualityRank(MusicQualityLevel.STANDARD)
             if (song.numericId > 0L) {
                 val probeTop = runCatching {
@@ -623,20 +733,14 @@ class PlayerController(
                 }
             }
             if (settings.enableMusicUnblock) {
-                val hasLosslessUnblock = settings.lxMusicScripts.any { it.enabled } ||
-                    settings.enabledMusicSources.any { it in listOf("gdmusic", "pyncmd", "kuwo", "kugou") }
-                if (hasLosslessUnblock) {
-                    effectiveMaxRank = maxOf(effectiveMaxRank, MusicQualityLevel.getQualityRank(MusicQualityLevel.LOSSLESS))
-                } else {
-                    effectiveMaxRank = maxOf(effectiveMaxRank, MusicQualityLevel.getQualityRank(MusicQualityLevel.EXHIGH))
-                }
+                effectiveMaxRank = MusicQualityLevel.getQualityRank(MusicQualityLevel.JYMASTER)
             }
 
-            map.values.map { tier ->
-                val r = MusicQualityLevel.getQualityRank(tier.level)
-                val playable = tier.playableNow || r <= effectiveMaxRank
-                tier.copy(playableNow = playable)
-            }.sortedByDescending { MusicQualityLevel.getQualityRank(it.level) }
+            sortAndNormalizeDownloadTiers(
+                tiers = map.values.toList(),
+                enableAutoUnblock = settings.enableMusicUnblock,
+                effectiveMaxRank = effectiveMaxRank
+            )
         }
     }
 
@@ -1081,25 +1185,48 @@ class PlayerController(
             }
         }
 
-        // 2.4 汽水音乐原生音频直连（仅未开启解灰或手动指定源时单独走；开启解灰时并入下方 2.6 并发竞速，避免加密曲目串行卡顿）
-        if (song.source.equals("qishui", ignoreCase = true) &&
-            !settings.enableMusicUnblock &&
-            thirdPartyMusicService != null
-        ) {
-            val qid = song.qishuiTrackId?.takeIf { it.isNotBlank() }
-                ?: song.nativeTrackId?.takeIf { it.isNotBlank() }
-                ?: song.id.removePrefix("qishui_")
-            if (qid.isNotBlank()) {
-                val qishuiStream = thirdPartyMusicService.getQishuiPlayUrl(qid, preferLossless, targetQuality)
-                if (qishuiStream != null && qishuiStream.first.isNotBlank()) {
-                    val kbps = qishuiStream.second
-                    val level = MusicQualityLevel.inferActualQualityLevel(null, qishuiStream.first, kbps, 0L)
-                    val badge = MusicQualityLevel.formatActualQualityBadge(level, null, kbps, targetQuality)
-                    return StreamResolution(
-                        ResolvedPlayableStream(qishuiStream.first, "qishui", badge, level, kbps, 0L)
+        // 2.4 汽水音乐三层试听识别 + 自动第三方完整版解灰
+        if (song.source.equals("qishui", ignoreCase = true) && forcePlatform == null) {
+            var qishuiTrialFallback: ResolvedPlayableStream? = null
+            if (thirdPartyMusicService != null) {
+                val qid = song.qishuiTrackId?.takeIf { it.isNotBlank() }
+                    ?: song.nativeTrackId?.takeIf { it.isNotBlank() }
+                    ?: song.id.removePrefix("qishui_")
+                if (qid.isNotBlank()) {
+                    val qRes = thirdPartyMusicService.getQishuiPlayUrl(
+                        trackId = qid,
+                        preferLossless = preferLossless,
+                        targetQualityLevel = targetQuality,
+                        expectedDurationMs = song.durationMs
                     )
+                    if (qRes != null && qRes.url.isNotBlank()) {
+                        val kbps = qRes.bitrateKbps
+                        val level = MusicQualityLevel.inferActualQualityLevel(null, qRes.url, kbps, 0L)
+                        val badge = MusicQualityLevel.formatActualQualityBadge(level, null, kbps, targetQuality)
+                        val candidateStream = ResolvedPlayableStream(qRes.url, "qishui", badge, level, kbps, 0L)
+                        if (!qRes.isPreview || !settings.enableMusicUnblock) {
+                            return StreamResolution(candidateStream)
+                        }
+                        qishuiTrialFallback = candidateStream
+                    }
                 }
             }
+            if (settings.enableMusicUnblock) {
+                val unblocked = unblockService.matchAudioUrl(
+                    song = song,
+                    preferLossless = preferLossless,
+                    targetQualityLevel = targetQuality,
+                    allowFastStart = allowFastStart,
+                    onEarlyCandidate = onEarly?.let { cb -> { ub -> cb(ub.toResolved(targetQuality)) } }
+                )
+                if (unblocked != null && unblocked.url.isNotBlank()) {
+                    return StreamResolution(unblocked.toResolved(targetQuality))
+                }
+            }
+            if (qishuiTrialFallback != null) {
+                return StreamResolution(qishuiTrialFallback)
+            }
+            return null
         }
 
         // 2.5 Bilibili 音频直连
@@ -1122,122 +1249,43 @@ class PlayerController(
             }
         }
 
-        // 2.6 自动最高音质竞速（官方源与全部第三方/落雪/自带源并发竞速：任一通道一旦命中目标无损/高音质立刻非阻塞返回秒播）
+        // 2.6 登录态智能路由（网易云 / QQ 音乐独立判断）：
+        // - 未登录平台且开启自动解灰 → 优先直接走第三方多源（跳过游客 128k / 30s 试听），仅无匹配时回落官方游客直连
+        // - 已登录平台 → 优先走官方会员路线（母带 / Hi-Res / 无损直出），仅无版权或试听片段时再回落第三方解灰
+        val isQqSong = song.source.equals("qq", ignoreCase = true)
+        val isNeteaseSong = !isQqSong && (song.source.equals("netease", ignoreCase = true) || song.numericId > 0L)
+        val isNeteaseLoggedIn = apiClient.hasLoggedInCookie()
+        val isQqLoggedIn = qqMusicService?.hasLoggedInSession() == true
+        val preferThirdPartyFirst = shouldPreferThirdPartyBeforeOfficial(
+            isNeteaseSong = isNeteaseSong,
+            isNeteaseLoggedIn = isNeteaseLoggedIn,
+            isQqSong = isQqSong,
+            isQqLoggedIn = isQqLoggedIn,
+            enableAutoUnblock = settings.enableMusicUnblock,
+            forcePlatform = forcePlatform
+        )
+
         var unblockAlreadyTried = false
-        if (forcePlatform == null && settings.enableMusicUnblock) {
+        if (preferThirdPartyFirst) {
             unblockAlreadyTried = true
-            val targetRank = MusicQualityLevel.getQualityRank(targetQuality)
-            val raceJob = SupervisorJob()
-            val raceScope = CoroutineScope(raceJob + Dispatchers.IO)
-            val best = try {
-                val offDef = raceScope.async {
-                    when {
-                        song.source.equals("qishui", ignoreCase = true) && thirdPartyMusicService != null -> {
-                            val qid = song.qishuiTrackId?.takeIf { it.isNotBlank() }
-                                ?: song.nativeTrackId?.takeIf { it.isNotBlank() }
-                                ?: song.id.removePrefix("qishui_")
-                            if (qid.isBlank()) null
-                            else thirdPartyMusicService.getQishuiPlayUrl(qid, preferLossless, targetQuality)
-                                ?.takeIf { it.first.isNotBlank() }?.let { (qUrl, kbps) ->
-                                    val lvl = MusicQualityLevel.inferActualQualityLevel(null, qUrl, kbps, 0L)
-                                    val badge = MusicQualityLevel.formatActualQualityBadge(lvl, null, kbps, targetQuality)
-                                    ResolvedPlayableStream(qUrl, "qishui", badge, lvl, kbps, 0L)
-                                }
-                        }
-                        song.source.equals("qq", ignoreCase = true) && qqMusicService != null -> {
-                            val mid = song.qqSongMid?.takeIf { it.isNotBlank() } ?: song.id.removePrefix("qq_")
-                            if (mid.isBlank()) null
-                            else qqMusicService.getSongPlayUrl(
-                                songMid = mid,
-                                preferLossless = preferLossless,
-                                targetQualityLevel = targetQuality,
-                                allowFastStart = allowFastStart
-                            )?.takeIf { it.isNotBlank() }?.let { qqUrl ->
-                                val lvl = MusicQualityLevel.inferActualQualityLevel(null, qqUrl, 0, 0L)
-                                val badge = MusicQualityLevel.getShortBadgeName(lvl)
-                                val estKbps = when (lvl) {
-                                    MusicQualityLevel.JYMASTER, MusicQualityLevel.HIRES -> 1600
-                                    MusicQualityLevel.LOSSLESS -> 999
-                                    MusicQualityLevel.EXHIGH -> 320
-                                    else -> 128
-                                }
-                                ResolvedPlayableStream(qqUrl, "qq", badge, lvl, estKbps, 0L)
-                            }
-                        }
-                        song.numericId > 0L -> {
-                            val official = apiClient.getSongUrlWithLevel(song.numericId, targetQuality)
-                            if (!official.url.isNullOrBlank() && !official.isFreeTrial) {
-                                val kbps = if (official.bitrate >= 1000) official.bitrate / 1000 else official.bitrate
-                                val lvl = MusicQualityLevel.inferActualQualityLevel(
-                                    official.level, official.url, kbps, official.size
-                                )
-                                val badge = MusicQualityLevel.formatActualQualityBadge(
-                                    lvl, official.type, official.bitrate, targetQuality
-                                )
-                                ResolvedPlayableStream(official.url, "netease", badge, lvl, kbps, official.size)
-                            } else null
-                        }
-                        else -> null
-                    }
-                }
-                val ubDef = raceScope.async {
-                    unblockService.matchAudioUrl(
-                        song = song,
-                        preferLossless = preferLossless,
-                        targetQualityLevel = targetQuality,
-                        allowFastStart = allowFastStart,
-                        onEarlyCandidate = onEarly?.let { cb -> { ub -> cb(ub.toResolved(targetQuality)) } }
-                    )?.takeIf { it.url.isNotBlank() }?.toResolved(targetQuality)
-                }
-
-                // 竞速 select：仅当先到源真正达到目标音质（targetRank）时才取消另一路；
-                // 否则先用已到手的音质秒播，同时等待另一路完成，若另一路有更高音质（如超清母带/Hi-Res）则无缝升舱切换！
-                val (firstWinner, secondDef) = select {
-                    ubDef.onAwait { res -> res to offDef }
-                    offDef.onAwait { res -> res to ubDef }
-                }
-                if (firstWinner != null &&
-                    MusicQualityLevel.getQualityRank(firstWinner.qualityLevel) >= targetRank
-                ) {
-                    secondDef.cancel()
-                    firstWinner
-                } else {
-                    // 渐进模式：先用已到手的音质起播，另一路继续在同一次解析中找更高音质
-                    if (firstWinner != null && onEarly != null) onEarly(firstWinner)
-                    val secondWinner = secondDef.await()
-                    when {
-                        firstWinner != null && secondWinner != null -> {
-                            val r1 = MusicQualityLevel.getQualityRank(firstWinner.qualityLevel)
-                            val r2 = MusicQualityLevel.getQualityRank(secondWinner.qualityLevel)
-                            val firstIsOfficial = firstWinner.platform.lowercase() in setOf("netease", "qq", "qishui")
-                            val secondIsOfficial = secondWinner.platform.lowercase() in setOf("netease", "qq", "qishui")
-                            when {
-                                r2 > r1 -> secondWinner
-                                r1 > r2 -> firstWinner
-                                secondIsOfficial && !firstIsOfficial && firstWinner.bitrateKbps <= secondWinner.bitrateKbps + 128 -> secondWinner
-                                firstIsOfficial && !secondIsOfficial && secondWinner.bitrateKbps <= firstWinner.bitrateKbps + 128 -> firstWinner
-                                secondWinner.bitrateKbps > firstWinner.bitrateKbps -> secondWinner
-                                else -> firstWinner
-                            }
-                        }
-                        secondWinner != null -> secondWinner
-                        else -> firstWinner
-                    }
-                }
-            } finally {
-                raceJob.cancel()
-            }
-
-            if (best != null) {
+            val unblocked = unblockService.matchAudioUrl(
+                song = song,
+                preferLossless = preferLossless,
+                targetQualityLevel = targetQuality,
+                allowFastStart = allowFastStart,
+                onEarlyCandidate = onEarly?.let { cb -> { ub -> cb(ub.toResolved(targetQuality)) } }
+            )
+            if (unblocked != null && unblocked.url.isNotBlank()) {
+                val resolved = unblocked.toResolved(targetQuality)
                 val canUpgrade = onEarly == null && allowFastStart &&
-                    MusicQualityLevel.getQualityRank(best.qualityLevel) < MusicQualityLevel.getQualityRank(targetQuality)
-                return StreamResolution(best, shouldTryBackgroundLossless = canUpgrade)
+                    MusicQualityLevel.getQualityRank(resolved.qualityLevel) < MusicQualityLevel.getQualityRank(targetQuality)
+                return StreamResolution(resolved, shouldTryBackgroundLossless = canUpgrade)
             }
         }
 
-        // 3. 显式锁定网易云官方或未开启解灰时的原生直连
+        // 3. 官方会员直连（已登录优先走官方完整流，或未登录第三方无匹配时的官方游客兜底）
         var officialStream: ResolvedPlayableStream? = null
-        if (song.source.equals("qq", ignoreCase = true) && forcePlatform == null && qqMusicService != null) {
+        if (isQqSong && forcePlatform == null && qqMusicService != null) {
             val mid = song.qqSongMid?.takeIf { it.isNotBlank() } ?: song.id.removePrefix("qq_")
             if (mid.isNotBlank()) {
                 val qqUrl = qqMusicService.getSongPlayUrl(
@@ -1277,10 +1325,13 @@ class PlayerController(
                     bitrateKbps = kbps,
                     sizeBytes = official.size
                 )
-
+                // 已登录网易云拿到非试听完整流直接返回，不再让第三方覆盖官方会员流
+                if (isNeteaseLoggedIn || forcePlatform.equals("netease", ignoreCase = true)) {
+                    return StreamResolution(officialStream)
+                }
                 val isHighEnough = MusicQualityLevel.getQualityRank(level) >=
                     MusicQualityLevel.getQualityRank(targetQuality)
-                if (isHighEnough || forcePlatform.equals("netease", ignoreCase = true)) {
+                if (isHighEnough) {
                     return StreamResolution(officialStream)
                 }
                 if (allowFastStart && settings.enableMusicUnblock) {
@@ -1289,12 +1340,11 @@ class PlayerController(
             }
         }
 
-        // 若用户显式锁定网易云官方直连且官方可播，则保留官方直连；若官方返回灰歌/试听无完整流且开启了解灰，仍自动回退解灰
         if (forcePlatform.equals("netease", ignoreCase = true) && officialStream != null) {
             return StreamResolution(officialStream)
         }
 
-        // 5. 开启自动解灰或官方仅返回试听/有损时，并发竞速获取完整或无损音源（若 2.6 已竞速过则不重复二次超时等待）
+        // 5. 官方返回无版权或试听片段时，回落第三方多源解灰
         if (!unblockAlreadyTried && (settings.enableMusicUnblock || song.numericId <= 0L)) {
             val unblocked = unblockService.matchAudioUrl(
                 song = song,
@@ -1866,6 +1916,12 @@ class PlayerController(
         eqProcessor.applyConfig(config)
         _uiState.update { it.copy(equalizerConfig = config) }
         settingsRepo.updateSettings { it.copy(equalizer = config) }
+    }
+
+    fun applyVocalStemConfig(config: VocalStemConfig) {
+        eqProcessor.applyStemConfig(config)
+        _uiState.update { it.copy(vocalStemConfig = config) }
+        settingsRepo.updateSettings { it.copy(stemSeparation = config) }
     }
 
     fun applyCurrentAudioEnhancements(song: SongItem? = _uiState.value.currentSong) {

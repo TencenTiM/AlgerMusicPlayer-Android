@@ -107,7 +107,8 @@ fun SongRowItem(
     onDownload: () -> Unit,
     onSwitchSource: (() -> Unit)? = null,
     onShowComments: (() -> Unit)? = null,
-    onOpenMv: (() -> Unit)? = null
+    onOpenMv: (() -> Unit)? = null,
+    onExportCueTrack: (() -> Unit)? = null
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
@@ -196,6 +197,9 @@ fun SongRowItem(
                 if (!badge.isNullOrBlank()) {
                     BadgeTag(badge, CyanPlayHighlight)
                 }
+                if (song.isCueSplitTrack) {
+                    BadgeTag("CUE", Color(0xFF9333EA))
+                }
                 if (song.mvId > 0L && onOpenMv != null) {
                     Box(modifier = Modifier.clickable(onClick = onOpenMv)) {
                         BadgeTag("MV", EmeraldAccent)
@@ -241,6 +245,15 @@ fun SongRowItem(
                                 onClick = onAddToQueueNext
                             )
                         )
+                        if (song.isLocalSong && song.isCueSplitTrack && onExportCueTrack != null) {
+                            add(
+                                AlgerGlassMenuItem(
+                                    label = "导出独立无损分轨",
+                                    icon = Icons.Outlined.Download,
+                                    onClick = onExportCueTrack
+                                )
+                            )
+                        }
                         if (!song.isLocalSong) {
                             add(
                                 AlgerGlassMenuItem(

@@ -86,6 +86,15 @@ fun QqMusicScreen(
     onLoadZone: () -> Unit,
     onSelectCategory: (String) -> Unit,
     onSelectBoard: (String) -> Unit,
+    onSelectNewSongArea: (Int) -> Unit = {},
+    onSelectArtistFilter: (Int, Int) -> Unit = { _, _ -> },
+    onLoadMoreArtists: () -> Unit = {},
+    onOpenArtist: (com.algermusic.player.model.ArtistItem) -> Unit = {},
+    onSelectAlbumArea: (Int) -> Unit = {},
+    onLoadMoreAlbums: () -> Unit = {},
+    onOpenAlbum: (com.algermusic.player.model.AlbumItem) -> Unit = {},
+    onLoadRadios: () -> Unit = {},
+    onOpenRadio: (com.algermusic.player.model.RadioItem) -> Unit = {},
     onSearchQueryChange: (String) -> Unit,
     onSearch: (String) -> Unit,
     onOpenPlaylist: (String) -> Unit,
@@ -234,13 +243,47 @@ fun QqMusicScreen(
                     }
                 }
             } else {
-                AlgerSegmentedTabs(
-                    tabs = listOf("推荐歌单", "巅峰榜单", "我的 QQ 歌单"),
-                    selectedIndex = selectedSectionTab,
-                    onSelect = { selectedSectionTab = it },
-                    accent = QqGreen,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-                )
+                val qqChannelTabs = remember {
+                    listOf("分类歌单", "新歌速递", "官方榜单", "分类歌手", "新碟上架", "场景电台", "我的歌单")
+                }
+                LaunchedEffect(selectedSectionTab) {
+                    when (selectedSectionTab) {
+                        1 -> if (state.newSongs.isEmpty() && !state.isNewSongsLoading) onSelectNewSongArea(state.newSongArea)
+                        3 -> if (state.artists.isEmpty() && !state.isArtistsLoading) onSelectArtistFilter(state.artistArea, state.artistSex)
+                        4 -> if (state.albums.isEmpty() && !state.isAlbumsLoading) onSelectAlbumArea(state.albumArea)
+                        5 -> if (state.radioGroups.isEmpty() && !state.isRadiosLoading) onLoadRadios()
+                    }
+                }
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    itemsIndexed(qqChannelTabs) { idx, title ->
+                        val selected = selectedSectionTab == idx
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(
+                                    if (selected) QqGreen else MaterialTheme.colorScheme.surfaceContainerLow
+                                )
+                                .border(
+                                    width = if (selected) 0.dp else 0.7.dp,
+                                    color = if (selected) QqGreen else MaterialTheme.colorScheme.outlineVariant,
+                                    shape = RoundedCornerShape(18.dp)
+                                )
+                                .clickable { selectedSectionTab = idx }
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = title,
+                                fontSize = 13.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
 
                 when (selectedSectionTab) {
                     0 -> {
@@ -304,6 +347,77 @@ fun QqMusicScreen(
                     }
 
                     1 -> {
+                        // 新歌速递（6 语种分区）
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 116.dp)
+                        ) {
+                            item {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    LazyRow(
+                                        modifier = Modifier.weight(1f),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        items(QqMusicService.NEW_SONG_AREAS, key = { it.first }) { (area, title) ->
+                                            FilterChip(
+                                                selected = state.newSongArea == area,
+                                                onClick = { onSelectNewSongArea(area) },
+                                                label = { Text(title) },
+                                                colors = FilterChipDefaults.filterChipColors(
+                                                    selectedContainerColor = QqGreen.copy(alpha = 0.20f),
+                                                    selectedLabelColor = QqGreen
+                                                )
+                                            )
+                                        }
+                                    }
+                                    if (state.newSongs.isNotEmpty()) {
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Box(
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .clip(CircleShape)
+                                                .background(QqGreen.copy(alpha = 0.16f))
+                                                .clickable { onPlaySong(state.newSongs.first(), state.newSongs) },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(Icons.Filled.PlayArrow, contentDescription = "播放全部", tint = QqGreen, modifier = Modifier.size(19.dp))
+                                        }
+                                    }
+                                }
+                            }
+                            if (state.isNewSongsLoading && state.newSongs.isEmpty()) {
+                                item {
+                                    Box(modifier = Modifier.fillMaxWidth().height(220.dp), contentAlignment = Alignment.Center) {
+                                        CircularProgressIndicator(color = QqGreen)
+                                    }
+                                }
+                            } else {
+                                itemsIndexed(state.newSongs, key = { idx, s -> "qns_${idx}_${s.id}" }) { idx, song ->
+                                    SongRowItem(
+                                        song = song,
+                                        index = idx + 1,
+                                        isCurrent = song.id == currentSongId,
+                                        isPlaying = isPlaying,
+                                        isLiked = isFavorite(song.id),
+                                        onClick = { onPlaySong(song, state.newSongs) },
+                                        onToggleLike = { onToggleFavorite(song) },
+                                        onAddToQueueNext = { onAddToQueueNext(song) },
+                                        onDownload = { onDownloadSong(song) },
+                                        onSwitchSource = { onSwitchSource(song) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    2 -> {
+                        // 官方榜单（8 大巅峰榜）
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(bottom = 116.dp)
@@ -378,7 +492,202 @@ fun QqMusicScreen(
                         }
                     }
 
-                    2 -> {
+                    3 -> {
+                        // 分类歌手（地区 × 性别 双筛选 + 3 列圆形头像网格）
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 116.dp)
+                        ) {
+                            item {
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    items(QqMusicService.ARTIST_AREAS, key = { it.first }) { (area, title) ->
+                                        FilterChip(
+                                            selected = state.artistArea == area,
+                                            onClick = { onSelectArtistFilter(area, state.artistSex) },
+                                            label = { Text(title) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = QqGreen.copy(alpha = 0.20f),
+                                                selectedLabelColor = QqGreen
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                            item {
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    items(QqMusicService.ARTIST_SEXES, key = { it.first }) { (sex, title) ->
+                                        FilterChip(
+                                            selected = state.artistSex == sex,
+                                            onClick = { onSelectArtistFilter(state.artistArea, sex) },
+                                            label = { Text(title) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = QqGreen.copy(alpha = 0.20f),
+                                                selectedLabelColor = QqGreen
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                            if (state.isArtistsLoading && state.artists.isEmpty()) {
+                                item {
+                                    Box(modifier = Modifier.fillMaxWidth().height(220.dp), contentAlignment = Alignment.Center) {
+                                        CircularProgressIndicator(color = QqGreen)
+                                    }
+                                }
+                            } else {
+                                val rows = state.artists.chunked(3)
+                                items(rows.size) { rowIdx ->
+                                    val trio = rows[rowIdx]
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        trio.forEach { artist ->
+                                            ArtistAvatarGridTile(
+                                                artist = artist,
+                                                modifier = Modifier.weight(1f),
+                                                onClick = { onOpenArtist(artist) }
+                                            )
+                                        }
+                                        repeat(3 - trio.size) { Spacer(modifier = Modifier.weight(1f)) }
+                                    }
+                                }
+                                if (state.hasMoreArtists && state.artists.isNotEmpty()) {
+                                    item(key = "qq_artists_more") {
+                                        PlazaLoadMoreFooter(
+                                            isLoading = state.isArtistsLoading,
+                                            accent = QqGreen,
+                                            onLoadMore = onLoadMoreArtists
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    4 -> {
+                        // 新碟上架（6 语种双列分页）
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 116.dp)
+                        ) {
+                            item {
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    items(QqMusicService.ALBUM_AREAS, key = { it.first }) { (area, title) ->
+                                        FilterChip(
+                                            selected = state.albumArea == area,
+                                            onClick = { onSelectAlbumArea(area) },
+                                            label = { Text(title) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = QqGreen.copy(alpha = 0.20f),
+                                                selectedLabelColor = QqGreen
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                            if (state.isAlbumsLoading && state.albums.isEmpty()) {
+                                item {
+                                    Box(modifier = Modifier.fillMaxWidth().height(220.dp), contentAlignment = Alignment.Center) {
+                                        CircularProgressIndicator(color = QqGreen)
+                                    }
+                                }
+                            } else {
+                                val rows = state.albums.chunked(2)
+                                items(rows.size) { rowIdx ->
+                                    val pair = rows[rowIdx]
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        pair.forEach { album ->
+                                            NeteaseGridCard(
+                                                coverUrl = album.safePicUrl,
+                                                title = album.name,
+                                                subtitle = album.artistName.ifBlank { "QQ新碟" },
+                                                badgeText = null,
+                                                modifier = Modifier.weight(1f),
+                                                onClick = { onOpenAlbum(album) }
+                                            )
+                                        }
+                                        if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                                if (state.hasMoreAlbums && state.albums.isNotEmpty()) {
+                                    item(key = "qq_albums_more") {
+                                        PlazaLoadMoreFooter(
+                                            isLoading = state.isAlbumsLoading,
+                                            accent = QqGreen,
+                                            onLoadMore = onLoadMoreAlbums
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    5 -> {
+                        // 场景电台（分组网格）
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 116.dp)
+                        ) {
+                            if (state.isRadiosLoading && state.radioGroups.isEmpty()) {
+                                item {
+                                    Box(modifier = Modifier.fillMaxWidth().height(220.dp), contentAlignment = Alignment.Center) {
+                                        CircularProgressIndicator(color = QqGreen)
+                                    }
+                                }
+                            } else {
+                                state.radioGroups.forEach { (groupName, radios) ->
+                                    item(key = "rg_hdr_$groupName") {
+                                        AlgerSectionHeader(
+                                            title = groupName,
+                                            subtitle = "${radios.size} 个电台",
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                    val rows = radios.chunked(2)
+                                    items(rows.size, key = { idx -> "rg_${groupName}_$idx" }) { rowIdx ->
+                                        val pair = rows[rowIdx]
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            pair.forEach { radio ->
+                                                NeteaseGridCard(
+                                                    coverUrl = radio.safePicUrl,
+                                                    title = radio.name,
+                                                    subtitle = radio.category.ifBlank { groupName },
+                                                    badgeText = if (radio.playCount > 0L) "${radio.playCount / 10000}万听" else null,
+                                                    modifier = Modifier.weight(1f),
+                                                    onClick = { onOpenRadio(radio) }
+                                                )
+                                            }
+                                            if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    6 -> {
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 116.dp),

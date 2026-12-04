@@ -204,7 +204,8 @@ fun LocalMusicScreen(
     onPlaySong: (SongItem, List<SongItem>) -> Unit,
     onToggleFavorite: (SongItem) -> Unit,
     onAddToQueueNext: (SongItem) -> Unit,
-    onDownloadSong: (SongItem) -> Unit = {}
+    onDownloadSong: (SongItem) -> Unit = {},
+    onExportCueTrack: ((SongItem) -> Unit)? = null
 ) {
     val isNasMode = sourceMode == "nas"
     val keyboard = LocalSoftwareKeyboardController.current
@@ -786,7 +787,8 @@ fun LocalMusicScreen(
                                         onClick = { onPlaySong(song, searchResults) },
                                         onToggleLike = { onToggleFavorite(song) },
                                         onAddToQueueNext = { onAddToQueueNext(song) },
-                                        onDownload = if (isNasMode) ({ onDownloadSong(song) }) else ({})
+                                        onDownload = if (isNasMode) ({ onDownloadSong(song) }) else ({}),
+                                        onExportCueTrack = if (!isNasMode && onExportCueTrack != null) ({ onExportCueTrack(song) }) else null
                                     )
                                 }
                             } else {
@@ -963,7 +965,8 @@ fun LocalMusicScreen(
                             onPlaySong = onPlaySong,
                             onToggleFavorite = onToggleFavorite,
                             onAddToQueueNext = onAddToQueueNext,
-                            onDownloadSong = if (isNasMode) onDownloadSong else ({})
+                            onDownloadSong = if (isNasMode) onDownloadSong else ({}),
+                            onExportCueTrack = if (!isNasMode) onExportCueTrack else null
                         )
                     }
 
@@ -979,7 +982,8 @@ fun LocalMusicScreen(
                             onPlaySong = onPlaySong,
                             onToggleFavorite = onToggleFavorite,
                             onAddToQueueNext = onAddToQueueNext,
-                            onDownloadSong = if (isNasMode) onDownloadSong else ({})
+                            onDownloadSong = if (isNasMode) onDownloadSong else ({}),
+                            onExportCueTrack = if (!isNasMode) onExportCueTrack else null
                         )
                     }
 
@@ -1070,7 +1074,8 @@ fun LocalMusicScreen(
                             onPlaySong = onPlaySong,
                             onToggleFavorite = onToggleFavorite,
                             onAddToQueueNext = onAddToQueueNext,
-                            onDownloadSong = if (isNasMode) onDownloadSong else ({})
+                            onDownloadSong = if (isNasMode) onDownloadSong else ({}),
+                            onExportCueTrack = if (!isNasMode) onExportCueTrack else null
                         )
                     }
 
@@ -1164,7 +1169,8 @@ fun LocalMusicScreen(
                             onPlaySong = onPlaySong,
                             onToggleFavorite = onToggleFavorite,
                             onAddToQueueNext = onAddToQueueNext,
-                            onDownloadSong = if (isNasMode) onDownloadSong else ({})
+                            onDownloadSong = if (isNasMode) onDownloadSong else ({}),
+                            onExportCueTrack = if (!isNasMode) onExportCueTrack else null
                         )
                     }
 
@@ -1338,7 +1344,8 @@ fun LocalMusicScreen(
                                     onClick = { onPlaySong(song, page.folderSongs) },
                                     onToggleLike = { onToggleFavorite(song) },
                                     onAddToQueueNext = { onAddToQueueNext(song) },
-                                    onDownload = if (isNasMode) ({ onDownloadSong(song) }) else ({})
+                                    onDownload = if (isNasMode) ({ onDownloadSong(song) }) else ({}),
+                                    onExportCueTrack = if (!isNasMode && onExportCueTrack != null) ({ onExportCueTrack(song) }) else null
                                 )
                             }
                         }
@@ -1503,7 +1510,8 @@ private fun LocalSongListPane(
     onPlaySong: (SongItem, List<SongItem>) -> Unit,
     onToggleFavorite: (SongItem) -> Unit,
     onAddToQueueNext: (SongItem) -> Unit,
-    onDownloadSong: (SongItem) -> Unit = {}
+    onDownloadSong: (SongItem) -> Unit = {},
+    onExportCueTrack: ((SongItem) -> Unit)? = null
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1565,7 +1573,8 @@ private fun LocalSongListPane(
                 onClick = { onPlaySong(song, songs) },
                 onToggleLike = { onToggleFavorite(song) },
                 onAddToQueueNext = { onAddToQueueNext(song) },
-                onDownload = { onDownloadSong(song) }
+                onDownload = { onDownloadSong(song) },
+                onExportCueTrack = onExportCueTrack?.let { cb -> { cb(song) } }
             )
         }
     }

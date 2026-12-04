@@ -629,7 +629,8 @@ class LocalMusicScannerService(
                             durationMs = trackDur,
                             clipStartMs = ct.startMs,
                             clipEndMs = ct.endMs,
-                            cueSheetPath = cuePath
+                            cueSheetPath = cuePath,
+                            cueTrackNumber = ct.trackNumber
                         )
                     )
                     if (output.size % 10 == 0) onProgress(output.size)

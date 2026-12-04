@@ -76,6 +76,11 @@ fun DiscoverScreen(
     onOpenDailyRecommend: () -> Unit,
     onPlayPersonalFm: () -> Unit,
     onOpenToplists: () -> Unit,
+    onOpenPlaylistPlaza: () -> Unit = {},
+    onOpenNewSongsPlaza: () -> Unit = {},
+    onOpenArtistPlaza: () -> Unit = {},
+    onOpenAlbumPlaza: () -> Unit = {},
+    onOpenRadioPlaza: () -> Unit = {},
     onOpenQqMusic: () -> Unit,
     onOpenQishuiMusic: () -> Unit = {},
     onOpenThirdPartyZone: () -> Unit = {},
@@ -253,6 +258,56 @@ fun DiscoverScreen(
                         }
                         item {
                             GlassZonePill(
+                                label = "歌单广场",
+                                selected = false,
+                                isDark = isDark,
+                                glassSurface = glassSurface,
+                                glassBorderBrush = glassBorderBrush,
+                                onClick = onOpenPlaylistPlaza
+                            )
+                        }
+                        item {
+                            GlassZonePill(
+                                label = "新歌速递",
+                                selected = false,
+                                isDark = isDark,
+                                glassSurface = glassSurface,
+                                glassBorderBrush = glassBorderBrush,
+                                onClick = onOpenNewSongsPlaza
+                            )
+                        }
+                        item {
+                            GlassZonePill(
+                                label = "歌手",
+                                selected = false,
+                                isDark = isDark,
+                                glassSurface = glassSurface,
+                                glassBorderBrush = glassBorderBrush,
+                                onClick = onOpenArtistPlaza
+                            )
+                        }
+                        item {
+                            GlassZonePill(
+                                label = "新碟",
+                                selected = false,
+                                isDark = isDark,
+                                glassSurface = glassSurface,
+                                glassBorderBrush = glassBorderBrush,
+                                onClick = onOpenAlbumPlaza
+                            )
+                        }
+                        item {
+                            GlassZonePill(
+                                label = "电台",
+                                selected = false,
+                                isDark = isDark,
+                                glassSurface = glassSurface,
+                                glassBorderBrush = glassBorderBrush,
+                                onClick = onOpenRadioPlaza
+                            )
+                        }
+                        item {
+                            GlassZonePill(
                                 label = "第三方音源",
                                 selected = false,
                                 isDark = isDark,
@@ -409,10 +464,24 @@ fun DiscoverScreen(
             // 精选歌单（液态玻璃描边封面对齐架）
             if (state.recommendPlaylists.isNotEmpty()) {
                 item(key = "playlists") {
-                    BentoSectionTitle(
-                        title = "精选歌单",
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        BentoSectionTitle(title = "精选歌单")
+                        Text(
+                            text = "分类歌单 ›",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = EmeraldAccent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(onClick = onOpenPlaylistPlaza)
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                        )
+                    }
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -441,35 +510,49 @@ fun DiscoverScreen(
                     ) {
                         BentoSectionTitle(title = "推荐新音乐")
                         Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(18.dp))
-                                .background(EmeraldAccent.copy(alpha = if (isDark) 0.18f else 0.14f))
-                                .border(
-                                    0.7.dp,
-                                    EmeraldAccent.copy(alpha = 0.35f),
-                                    RoundedCornerShape(18.dp)
-                                )
-                                .clickable {
-                                    state.recommendNewSongs.firstOrNull()?.let {
-                                        onPlaySong(it, state.recommendNewSongs)
-                                    }
-                                }
-                                .padding(horizontal = 12.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(
-                                Icons.Filled.PlayArrow,
-                                contentDescription = null,
-                                tint = if (isDark) EmeraldAccent else EmeraldDark,
-                                modifier = Modifier.size(15.dp)
-                            )
                             Text(
-                                text = "播放全部",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (isDark) EmeraldAccent else EmeraldDark
+                                text = "分类新歌 ›",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = EmeraldAccent,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable(onClick = onOpenNewSongsPlaza)
+                                    .padding(horizontal = 6.dp, vertical = 4.dp)
                             )
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(EmeraldAccent.copy(alpha = if (isDark) 0.18f else 0.14f))
+                                    .border(
+                                        0.7.dp,
+                                        EmeraldAccent.copy(alpha = 0.35f),
+                                        RoundedCornerShape(18.dp)
+                                    )
+                                    .clickable {
+                                        state.recommendNewSongs.firstOrNull()?.let {
+                                            onPlaySong(it, state.recommendNewSongs)
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    Icons.Filled.PlayArrow,
+                                    contentDescription = null,
+                                    tint = if (isDark) EmeraldAccent else EmeraldDark,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = "播放全部",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isDark) EmeraldAccent else EmeraldDark
+                                )
+                            }
                         }
                     }
                 }
@@ -534,10 +617,24 @@ fun DiscoverScreen(
             // 新碟上架
             if (state.newAlbums.isNotEmpty()) {
                 item(key = "new_albums") {
-                    BentoSectionTitle(
-                        title = "新碟上架",
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        BentoSectionTitle(title = "新碟上架")
+                        Text(
+                            text = "全部新碟 ›",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = EmeraldAccent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(onClick = onOpenAlbumPlaza)
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                        )
+                    }
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -557,10 +654,24 @@ fun DiscoverScreen(
             // 热门歌手
             if (state.hotArtists.isNotEmpty()) {
                 item(key = "hot_artists") {
-                    BentoSectionTitle(
-                        title = "热门歌手",
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        BentoSectionTitle(title = "热门歌手")
+                        Text(
+                            text = "歌手分类 ›",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = EmeraldAccent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(onClick = onOpenArtistPlaza)
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                        )
+                    }
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp)

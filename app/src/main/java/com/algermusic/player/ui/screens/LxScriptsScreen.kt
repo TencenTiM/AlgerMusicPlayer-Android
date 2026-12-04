@@ -68,6 +68,7 @@ fun LxScriptsScreen(
     scripts: List<LxScriptItem>,
     activeScriptId: String,
     state: LxScriptsUiState,
+    scriptLatencies: Map<String, Long> = emptyMap(),
     onBack: () -> Unit,
     onImportUri: (Uri) -> Unit,
     onImportUrl: (String) -> Unit,
@@ -212,6 +213,25 @@ fun LxScriptsScreen(
                                                 fontSize = 10.sp,
                                                 color = EmeraldAccent,
                                                 fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                    val latencyMs = scriptLatencies[script.id]
+                                    if (latencyMs != null) {
+                                        val isTimeout = latencyMs < 0L
+                                        val latColor = when {
+                                            isTimeout -> Color(0xFFEF4444)
+                                            latencyMs < 350L -> EmeraldAccent
+                                            latencyMs < 1000L -> Color(0xFFF59E0B)
+                                            else -> Color(0xFFEF4444)
+                                        }
+                                        Surface(color = latColor.copy(alpha = 0.15f), shape = RoundedCornerShape(6.dp)) {
+                                            Text(
+                                                text = if (isTimeout) "超时" else "${latencyMs}ms",
+                                                fontSize = 10.sp,
+                                                color = latColor,
+                                                fontWeight = FontWeight.SemiBold,
                                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                             )
                                         }
