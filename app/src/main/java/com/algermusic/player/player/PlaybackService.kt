@@ -10,8 +10,14 @@ import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.LruCache
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
@@ -120,6 +126,7 @@ class PlaybackService : MediaLibraryService() {
 
     private var mediaSession: MediaLibrarySession? = null
     private var bluetoothReceiver: BroadcastReceiver? = null
+    private var audioDeviceCallback: AudioDeviceCallback? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     companion object {
@@ -299,8 +306,10 @@ class PlaybackService : MediaLibraryService() {
                     host.contains("kuwo.cn") -> builder.header("Referer", "https://www.kuwo.cn/")
                     host.contains("kugou.com") -> builder.header("Referer", "https://www.kugou.com/")
                     host.contains("migu.cn") -> builder.header("Referer", "https://music.migu.cn/")
-                    host.contains("douyin") || host.contains("bytedance") ->
+                    host.contains("douyin") || host.contains("bytedance") -> {
                         builder.header("Referer", "https://music.douyin.com/")
+                        builder.header("User-Agent", "LunaOpenSDK/1.0.10")
+                    }
                     host.contains("gdstudio.org") -> builder.header("Referer", "https://music.gdstudio.org/")
                     host.contains("126.net") || host.contains("163.com") ->
                         builder.header("Referer", "https://music.163.com/")
@@ -744,6 +753,33 @@ class PlaybackService : MediaLibraryService() {
             bluetoothReceiver = receiver
         }
 
+        // 耳机断开防公放双保险：监听 AudioDeviceCallback.onAudioDevicesRemoved，
+        // 蓝牙/有线耳机入盒或断开瞬间零延迟强制暂停，防止熄屏回落手机扬声器公放
+        runCatching {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (am != null) {
+                val cb = object : AudioDeviceCallback() {
+                    override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                        val isExternalAudioRemoved = removedDevices.any { dev ->
+                            val t = dev.type
+                            t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                                t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                                t == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                                t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                                t == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                    (t == AudioDeviceInfo.TYPE_BLE_HEADSET || t == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+                        }
+                        if (isExternalAudioRemoved && (exoPlayer.isPlaying || exoPlayer.playWhenReady)) {
+                            exoPlayer.pause()
+                        }
+                    }
+                }
+                am.registerAudioDeviceCallback(cb, Handler(Looper.getMainLooper()))
+                audioDeviceCallback = cb
+            }
+        }
+
         serviceScope.launch {
             combine(playerController.uiState, settingsRepo.favoritesFlow) { ui, favs ->
                 val liked = ui.currentSong?.let { s -> favs.any { it.id == s.id } } == true
@@ -806,6 +842,12 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        audioDeviceCallback?.let { cb ->
+            runCatching {
+                (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.unregisterAudioDeviceCallback(cb)
+            }
+        }
+        audioDeviceCallback = null
         bluetoothReceiver?.let { r -> runCatching { unregisterReceiver(r) } }
         bluetoothReceiver = null
         serviceScope.cancel()

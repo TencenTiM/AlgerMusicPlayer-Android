@@ -63,10 +63,12 @@ private data class BranchCandidate(
 class UnblockMusicService(
     private val settingsRepo: SettingsRepository,
     baseClient: OkHttpClient,
-    private val lxHost: LxScriptHostService? = null
+    private val lxHost: LxScriptHostService? = null,
+    private val bilibiliService: com.algermusic.player.data.api.BilibiliService? = null,
+    private val thirdPartyMusicService: com.algermusic.player.data.api.ThirdPartyMusicService? = null
 ) {
     companion object {
-        val ALL_PLATFORMS = listOf("gdmusic", "pyncmd", "kuwo", "kugou", "migu", "qq", "joox")
+        val ALL_PLATFORMS = listOf("bilibili", "kuwo", "qishui", "gdmusic", "pyncmd", "kugou", "qq", "migu", "joox")
 
         fun mapUserQualityToLxQuality(qualityLevel: String?): String = when (qualityLevel?.lowercase()) {
             MusicQualityLevel.JYMASTER, MusicQualityLevel.HIRES, MusicQualityLevel.SKY, MusicQualityLevel.JYEFFECT -> "flac24bit"
@@ -132,9 +134,11 @@ class UnblockMusicService(
     suspend fun probeAllSourceLatencies(lxScripts: List<LxScriptItem>) = withContext(Dispatchers.IO) {
         val builtInTargets = listOf(
             "netease" to "https://music.163.com/",
+            "bilibili" to "https://api.bilibili.com/",
+            "kuwo" to "http://search.kuwo.cn/",
+            "qishui" to "https://music.douyin.com/",
             "gdmusic" to GD_TIME_URL,
             "pyncmd" to "https://api.vkeys.cn/",
-            "kuwo" to "http://search.kuwo.cn/",
             "kugou" to "http://mobilecdn.kugou.com/",
             "migu" to "https://c.musicapp.migu.cn/",
             "qq" to "https://u.y.qq.com/",
@@ -383,6 +387,8 @@ class UnblockMusicService(
                     trySpecificLxScript(scriptId, song, preferLossless, targetQualityLevel)
                 }
                 lowerPlat == "lxmusic" -> tryLxMusic(song, preferLossless, targetQualityLevel)
+                lowerPlat == "bilibili" || lowerPlat == "bili" -> tryBilibili(song)
+                lowerPlat == "qishui" -> tryQishui(song, preferLossless, targetQualityLevel)
                 lowerPlat == "pyncmd" -> tryPyncmd(song, preferLossless, targetQualityLevel)
                 lowerPlat == "kuwo" -> tryKuwo(song, preferLossless, targetQualityLevel)
                 lowerPlat == "kugou" -> tryKugou(song, preferLossless, targetQualityLevel)
@@ -396,8 +402,9 @@ class UnblockMusicService(
                 else -> null
             } ?: return null
 
-            // lxmusic / lx:* 在 tryLxMusic 内部已完成 urlValidator 校验，避免重复发第二次 HTTP 探活请求
-            val alreadyValidated = lowerPlat == "lxmusic" || lowerPlat.startsWith("lx:")
+            // lxmusic / lx:* 在 tryLxMusic 内部已完成校验；bilibili .m4s 低码率完整 AAC 跳过 128k 体积下限避免误杀
+            val alreadyValidated = lowerPlat == "lxmusic" || lowerPlat.startsWith("lx:") ||
+                lowerPlat == "bilibili" || lowerPlat == "bili"
             val ok = if (alreadyValidated) true else isLikelyFullTrack(res.url, song, res.size, res.kbps)
             Log.i("UnblockTrace", "plat=$platform ok=$ok kbps=${res.kbps} size=${res.size} url=${res.url.take(72)}")
             if (!ok) return null
@@ -587,16 +594,108 @@ class UnblockMusicService(
         }
         if (musicRid.isBlank()) return null
 
-        val formats = if (preferLossless) listOf("flac|mp3", "mp3") else listOf("mp3")
-        for (fmt in formats) {
-            val playEndpoint =
-                "http://antiserver.kuwo.cn/anti.s?type=convert_url&format=$fmt&response=url&rid=MUSIC_$musicRid"
-            val playUrl = simpleGetString(playEndpoint)?.trim().orEmpty()
-            if (playUrl.startsWith("http", ignoreCase = true)) {
-                return BranchCandidate(playUrl, "kuwo")
-            }
+        // 跳过已被酷我拒绝的 format=flac|mp3，直接走原生 mp3（VIP 181KB 试听由 isLikelyFullTrack 自动拦截）
+        val playEndpoint =
+            "http://antiserver.kuwo.cn/anti.s?type=convert_url&format=mp3&response=url&rid=MUSIC_$musicRid"
+        val playUrl = simpleGetString(playEndpoint)?.trim().orEmpty()
+        if (playUrl.startsWith("http", ignoreCase = true)) {
+            return BranchCandidate(playUrl, "kuwo")
         }
         return null
+    }
+
+    // ==================== B 站 DASH 音频兜底 ====================
+
+    private suspend fun tryBilibili(song: SongItem): BranchCandidate? {
+        val bili = bilibiliService ?: return null
+        val cleanArtist = song.artistText.replace("未知歌手", "").trim()
+        val kw = "${song.name} $cleanArtist".trim().ifBlank { song.name.trim() }
+        if (kw.isBlank()) return null
+
+        val videos = runCatching { bili.searchVideos(kw, page = 1, pageSize = 10) }.getOrNull().orEmpty()
+        if (videos.isEmpty()) return null
+
+        val targetTitle = song.name.lowercase().replace(Regex("""[\s\-_()（）\[\]【】]+"""), "")
+        val targetArtist = cleanArtist.lowercase().replace(Regex("""[\s\-_()（）\[\]【】/、,]+"""), "")
+        val badWords = listOf("翻唱", "伴奏", "教学", "dj", "remix", "cover", "纯音乐", "钢琴", "吉他")
+        val goodWords = listOf("官方", "无损", "hi-res", "hires", "flac", "原版", "mv", "母带")
+
+        val best = videos.mapNotNull { v ->
+            val durSec = parseBiliDurationSec(v.duration)
+            if (durSec in 1L..39L || durSec > 900L) return@mapNotNull null
+            val titleNorm = v.title.lowercase().replace(Regex("""[\s\-_()（）\[\]【】]+"""), "")
+            val titleLow = v.title.lowercase()
+            var score = 0
+            if (targetTitle.isNotBlank() && titleNorm.contains(targetTitle)) score += 60
+            else return@mapNotNull null
+            if (targetArtist.isNotBlank() && (titleNorm.contains(targetArtist) || v.author.lowercase().contains(targetArtist))) {
+                score += 35
+            }
+            if (goodWords.any { titleLow.contains(it) }) score += 12
+            if (badWords.any { w -> titleLow.contains(w) && !song.name.lowercase().contains(w) }) score -= 22
+            if (song.durationMs > 20_000L && durSec > 0L) {
+                val diffSec = kotlin.math.abs(durSec - (song.durationMs / 1000L))
+                score += when {
+                    diffSec <= 15L -> 30
+                    diffSec <= 40L -> 15
+                    diffSec > 120L -> -25
+                    else -> 0
+                }
+            }
+            v to score
+        }.maxByOrNull { it.second }?.takeIf { it.second >= 50 }?.first ?: return null
+
+        val detail = runCatching { bili.getVideoDetail(best.bvid) }.getOrNull() ?: return null
+        val cid = detail.pages.firstOrNull()?.cid ?: return null
+        val audioUrl = runCatching { bili.getAudioStreamUrl(best.bvid, cid) }.getOrNull()
+            ?.takeIf { it.startsWith("http", ignoreCase = true) } ?: return null
+        return BranchCandidate(url = audioUrl, platform = "bilibili", kbps = 320)
+    }
+
+    private fun parseBiliDurationSec(raw: String): Long {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return 0L
+        clean.toLongOrNull()?.let { return it }
+        val parts = clean.split(":").mapNotNull { it.trim().toLongOrNull() }
+        return when (parts.size) {
+            2 -> parts[0] * 60L + parts[1]
+            3 -> parts[0] * 3600L + parts[1] * 60L + parts[2]
+            else -> 0L
+        }
+    }
+
+    // ==================== 汽水音乐兜底 ====================
+
+    private suspend fun tryQishui(
+        song: SongItem,
+        preferLossless: Boolean,
+        targetQualityLevel: String?
+    ): BranchCandidate? {
+        val tp = thirdPartyMusicService ?: return null
+        val trackId = if (song.source.equals("qishui", ignoreCase = true) && song.id.startsWith("qishui_")) {
+            song.id.removePrefix("qishui_")
+        } else {
+            val kw = "${song.name} ${song.artistText}".replace("未知歌手", "").trim()
+            if (kw.isBlank()) return null
+            val hits = runCatching { tp.searchSongs("qishui", kw, page = 1, pageSize = 6) }.getOrNull().orEmpty()
+            val matched = hits.firstOrNull { cand ->
+                cand.name.equals(song.name, ignoreCase = true) ||
+                    cand.name.contains(song.name, ignoreCase = true) ||
+                    song.name.contains(cand.name, ignoreCase = true)
+            } ?: return null
+            matched.id.removePrefix("qishui_")
+        }
+        if (trackId.isBlank()) return null
+        val res = runCatching {
+            tp.getQishuiPlayUrl(
+                trackId = trackId,
+                preferLossless = preferLossless,
+                targetQualityLevel = targetQualityLevel ?: MusicQualityLevel.EXHIGH,
+                expectedDurationMs = song.durationMs
+            )
+        }.getOrNull() ?: return null
+        if (res.isPreview || !res.url.startsWith("http", ignoreCase = true)) return null
+        return BranchCandidate(url = res.url, platform = "qishui", kbps = res.bitrateKbps)
     }
 
     // ==================== 酷狗 Kugou ====================

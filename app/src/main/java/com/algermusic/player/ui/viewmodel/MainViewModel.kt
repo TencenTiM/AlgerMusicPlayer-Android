@@ -50,6 +50,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -2000,26 +2001,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         testLxScript(parsed)
     }
 
-    fun importLxScriptFromUrl(url: String) {
-        val cleanUrl = url.trim()
-        if (!cleanUrl.startsWith("http://", ignoreCase = true) &&
-            !cleanUrl.startsWith("https://", ignoreCase = true)
+    fun importLxScriptFromUrl(url: String, apiKey: String = "") {
+        val rawUrl = url.trim()
+        if (!rawUrl.startsWith("http://", ignoreCase = true) &&
+            !rawUrl.startsWith("https://", ignoreCase = true)
         ) {
             _lxScriptsState.update { it.copy(statusMessage = "请输入有效的 http/https 脚本链接") }
             return
         }
+        val cleanKey = apiKey.trim()
+        val cleanUrl = if (cleanKey.isNotBlank()) {
+            rawUrl.toHttpUrlOrNull()?.newBuilder()
+                ?.setQueryParameter("key", cleanKey)
+                ?.build()
+                ?.toString()
+                ?: rawUrl
+        } else rawUrl
         _lxScriptsState.update { it.copy(isBusy = true, statusMessage = null) }
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     val req = Request.Builder()
                         .url(cleanUrl)
-                        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36")
+                        .header("User-Agent", "lx-music-desktop/2.0.0")
                         .get()
                         .build()
                     container.okHttpClient.newCall(req).execute().use { resp ->
                         if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
-                        resp.body?.string().orEmpty()
+                        val bytes = resp.body?.bytes() ?: ByteArray(0)
+                        if (bytes.size > 5 * 1024 * 1024) throw IllegalStateException("脚本文件超过 5MB 上限")
+                        val text = LxScriptHostService.decodeScriptBytes(bytes).trim()
+                        if (text.startsWith("{") ||
+                            text.startsWith("<!DOCTYPE", ignoreCase = true) ||
+                            text.startsWith("<html", ignoreCase = true)
+                        ) {
+                            throw IllegalStateException("服务端返回了非 JS 脚本内容，请检查链接或卡密")
+                        }
+                        text
                     }
                 }
             }
@@ -2038,7 +2056,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val content = app.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
+                    if (bytes.isEmpty()) throw IllegalStateException("文件为空")
+                    if (bytes.size > 5 * 1024 * 1024) throw IllegalStateException("脚本文件超过 5MB 上限")
+                    val content = LxScriptHostService.decodeScriptBytes(bytes)
                     val name = uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: "本地落雪音源"
                     name to content
                 }
@@ -2048,6 +2069,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 importLxScriptFromText(text, name)
             }.onFailure { ex ->
                 _lxScriptsState.update { it.copy(statusMessage = "读取文件失败: ${ex.message}") }
+            }
+        }
+    }
+
+    fun saveLxScriptApiKey(script: LxScriptItem, apiKey: String) {
+        _lxScriptsState.update { it.copy(isBusy = true, statusMessage = null) }
+        viewModelScope.launch {
+            val res = container.lxScriptHostService.updateScriptApiKey(script, apiKey)
+            _lxScriptsState.update { it.copy(isBusy = false) }
+            res.onSuccess { updated ->
+                container.lxScriptHostService.removeScriptRunner(updated.id)
+                container.settingsRepository.updateSettings { s ->
+                    s.copy(
+                        lxMusicScripts = s.lxMusicScripts.map { if (it.id == updated.id) updated else it }
+                    )
+                }
+                refreshLxScriptCapabilities()
+                _lxScriptsState.update { it.copy(statusMessage = "已更新《${updated.name}》卡密，正在重新检测...") }
+                testLxScript(updated)
+            }.onFailure { ex ->
+                _lxScriptsState.update { it.copy(statusMessage = "更新卡密失败: ${ex.message}") }
             }
         }
     }
@@ -2082,23 +2124,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = container.lxScriptHostService.testInitializeScript(script)
             val latencyMs = container.lxScriptHostService.probeScriptLatency(script)
+            val probeStatus = container.lxScriptHostService.scriptProbeStatus.value[script.id]
             container.unblockService.recordSourceLatency("lx:${script.id}", latencyMs)
             refreshLxScriptCapabilities()
             _lxScriptsState.update { cur ->
-                val latencySuffix = if (latencyMs > 0L) " · ${latencyMs}ms" else " · 测速超时"
                 val msg = res.fold(
                     onSuccess = { (plats, qual) ->
                         val pText = plats.joinToString("/") { LxScriptHostService.formatPlatformDisplayName(it) }
-                        "就绪 · $pText · $qual$latencySuffix"
+                        when (probeStatus) {
+                            is com.algermusic.player.data.unblock.LxScriptProbeStatus.Failed ->
+                                "检测失败: ${probeStatus.reason}"
+                            is com.algermusic.player.data.unblock.LxScriptProbeStatus.Success ->
+                                "就绪 · $pText · $qual · ${probeStatus.latencyMs}ms"
+                            null -> {
+                                val latencySuffix = if (latencyMs > 0L) " · ${latencyMs}ms" else " · 测速超时"
+                                "就绪 · $pText · $qual$latencySuffix"
+                            }
+                        }
                     },
                     onFailure = { ex ->
                         "初始化失败: ${ex.message}"
                     }
                 )
+                val failedProbe = probeStatus is com.algermusic.player.data.unblock.LxScriptProbeStatus.Failed
                 cur.copy(
                     testingScriptId = null,
                     testResults = cur.testResults + (script.id to msg),
-                    statusMessage = if (res.isSuccess) "《${script.name}》初始化成功" else msg
+                    statusMessage = if (res.isSuccess && !failedProbe) "《${script.name}》检测通过" else msg
                 )
             }
         }
@@ -2158,12 +2210,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectThirdPartySourceTab(sourceKey: String) {
+        val settings = container.settingsRepository.currentSettings
+        val declaredPlats = if (sourceKey.startsWith("lx:", ignoreCase = true)) {
+            val sid = sourceKey.substringAfter("lx:")
+            settings.lxMusicScripts.firstOrNull { it.id == sid }?.let { s ->
+                LxScriptHostService.extractStaticDeclaredPlatforms(s.scriptContent)
+            }.orEmpty()
+        } else if (sourceKey == "lx_all" || sourceKey == "lxmusic") {
+            settings.lxMusicScripts.filter { it.enabled }.flatMap { s ->
+                LxScriptHostService.extractStaticDeclaredPlatforms(s.scriptContent)
+            }.distinct()
+        } else emptyList()
+        val allowedCatalogKeys = ThirdPartyMusicService.catalogsForSource(
+            sourceKey = sourceKey,
+            enabledBuiltinSources = settings.enabledMusicSources,
+            lxSupportedPlatforms = declaredPlats
+        )
+        var catalogSwitched = false
         _thirdPartyZone.update { cur ->
-            if (cur.hubMode == "builtin") {
+            val nextCat = if (allowedCatalogKeys.isEmpty() || cur.catalogKey in allowedCatalogKeys) {
+                cur.catalogKey
+            } else {
+                catalogSwitched = true
+                allowedCatalogKeys.first()
+            }
+            val nextDefaultCat = if (catalogSwitched) {
+                ThirdPartyMusicService.getPlaylistCategories(nextCat).firstOrNull()?.first ?: ""
+            } else cur.categoryKey
+            val base = if (cur.hubMode == "builtin") {
                 cur.copy(selectedBuiltInSourceTab = sourceKey)
             } else {
                 cur.copy(selectedImportedSourceTab = sourceKey)
             }
+            if (catalogSwitched) {
+                base.copy(catalogKey = nextCat, categoryKey = nextDefaultCat, isSearchActive = false)
+            } else base
+        }
+        if (catalogSwitched) {
+            loadThirdPartyContent(resetPage = true)
         }
     }
 
@@ -2952,6 +3036,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val sourceLatencyMsFlow: StateFlow<Map<String, Long>> = container.unblockService.sourceLatencyMs
     val lxScriptLatencyMsFlow: StateFlow<Map<String, Long>> = container.lxScriptHostService.scriptLatencyMs
+    val lxScriptProbeStatusFlow: StateFlow<Map<String, com.algermusic.player.data.unblock.LxScriptProbeStatus>> =
+        container.lxScriptHostService.scriptProbeStatus
 
     private val _isProbingSourceLatencies = MutableStateFlow(false)
     val isProbingSourceLatencies: StateFlow<Boolean> = _isProbingSourceLatencies.asStateFlow()

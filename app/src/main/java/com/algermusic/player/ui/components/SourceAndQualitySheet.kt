@@ -87,9 +87,11 @@ fun SourceAndQualitySheet(
     val baseOptions = listOf(
         null to "自动多源并发竞速 (推荐)",
         "netease" to "网易云官方直连",
+        "bilibili" to "B 站音频 (DASH)",
+        "qishui" to "汽水音乐",
+        "kuwo" to "酷我音乐无损",
         "gdmusic" to "GD 多源无损库",
         "pyncmd" to "PyNCMD 镜像解析",
-        "kuwo" to "酷我音乐无损",
         "kugou" to "酷狗音乐",
         "migu" to "咪咕音乐",
         "qq" to "QQ 音乐通道",

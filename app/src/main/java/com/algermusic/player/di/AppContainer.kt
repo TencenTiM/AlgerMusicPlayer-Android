@@ -42,7 +42,13 @@ class AppContainer(context: Context) {
     val bilibiliService = BilibiliService(settingsRepository, okHttpClient)
     val thirdPartyMusicService = ThirdPartyMusicService(apiClient, qqMusicService, okHttpClient)
     val lxScriptHostService = LxScriptHostService(appContext, qqMusicService, okHttpClient)
-    val unblockService = UnblockMusicService(settingsRepository, okHttpClient, lxScriptHostService)
+    val unblockService = UnblockMusicService(
+        settingsRepo = settingsRepository,
+        baseClient = okHttpClient,
+        lxHost = lxScriptHostService,
+        bilibiliService = bilibiliService,
+        thirdPartyMusicService = thirdPartyMusicService
+    )
     val nasMusicService = com.algermusic.player.data.nas.NasMusicService(settingsRepository, okHttpClient)
     val lyricService = LyricService(appContext, apiClient, settingsRepository, okHttpClient, qqMusicService, nasMusicService)
     val localScanner = LocalMusicScannerService(appContext, settingsRepository)

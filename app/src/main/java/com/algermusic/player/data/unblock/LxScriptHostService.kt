@@ -46,6 +46,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.FormBody
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -66,6 +67,11 @@ data class LxMatchedUrl(
     val quality: String,
     val scriptName: String
 )
+
+sealed interface LxScriptProbeStatus {
+    data class Success(val latencyMs: Long) : LxScriptProbeStatus
+    data class Failed(val reason: String) : LxScriptProbeStatus
+}
 
 /**
  * 落雪音源 (LX Music) JS 脚本宿主：
@@ -91,8 +97,85 @@ class LxScriptHostService(
         private val SCRIPT_ENDPOINT_URL_REGEX = Regex("""https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+""")
 
         private val KNOWN_PLATFORMS = listOf("tx", "kg", "kw", "mg", "wy")
-        private val KNOWN_QUALITIES = listOf("flac24bit", "flac", "320k", "128k")
+        val ALL_LX_QUALITIES = listOf(
+            "master", "atmos_plus", "atmos", "hires", "flac24bit", "flac", "320k", "128k"
+        )
+        private val KNOWN_QUALITIES = ALL_LX_QUALITIES
         private val HTML_TAG_CLEAN = Regex("""<[^>]+>""")
+        private val API_KEY_CONST_REGEX =
+            Regex("""(?:const|let|var)\s+(?:API_KEY|apiKey|SECRET_KEY)\s*=\s*["']([^"']*)["']""")
+        private val API_KEY_ERROR_KEYWORDS = listOf(
+            "卡密", "密钥", "赞助", "鉴权", "授权", "apikey", "api_key", "token", "401", "403"
+        )
+
+        /**
+         * 智能解码本地 SAF 导入的 .js 脚本字节（UTF-8 -> UTF-16 -> GB18030 -> ISO-8859-1），并剥离 UTF-8 BOM。
+         */
+        fun decodeScriptBytes(bytes: ByteArray): String {
+            if (bytes.isEmpty()) return ""
+            if (bytes.size >= 2) {
+                if (bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+                    return String(bytes, 2, bytes.size - 2, StandardCharsets.UTF_16LE).removePrefix("\uFEFF")
+                }
+                if (bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+                    return String(bytes, 2, bytes.size - 2, StandardCharsets.UTF_16BE).removePrefix("\uFEFF")
+                }
+            }
+            val utf8 = runCatching {
+                val dec = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                dec.decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+            }.getOrNull()
+            if (utf8 != null) return utf8.removePrefix("\uFEFF")
+            val gb = runCatching {
+                String(bytes, java.nio.charset.Charset.forName("GB18030"))
+            }.getOrNull()
+            return (gb ?: String(bytes, StandardCharsets.ISO_8859_1)).removePrefix("\uFEFF")
+        }
+
+        /**
+         * 判断是否应为该脚本显示「填卡密 / 改卡密」按钮（免卡密公益脚本隐藏该按钮）。
+         */
+        fun scriptSupportsOrNeedsApiKey(script: LxScriptItem, failReason: String? = null): Boolean {
+            if (API_KEY_CONST_REGEX.containsMatchIn(script.scriptContent)) return true
+            val srcUrl = script.sourceUrl.lowercase()
+            if (srcUrl.isNotBlank() &&
+                (srcUrl.contains("key=") || srcUrl.contains("apikey=") ||
+                    srcUrl.contains("api_key=") || srcUrl.contains("token="))
+            ) {
+                return true
+            }
+            val reason = failReason?.lowercase().orEmpty()
+            if (reason.isNotBlank() && API_KEY_ERROR_KEYWORDS.any { reason.contains(it) }) {
+                return true
+            }
+            return false
+        }
+
+        /**
+         * 静态提取脚本声明的平台列表（在沙箱初始化前即可按源隔离曲库）。
+         */
+        fun extractStaticDeclaredPlatforms(scriptContent: String): List<String> {
+            val found = mutableListOf<String>()
+            for (key in KNOWN_PLATFORMS) {
+                if (scriptContent.contains("\"$key\"", ignoreCase = true) ||
+                    scriptContent.contains("'$key'", ignoreCase = true) ||
+                    scriptContent.contains("$key:", ignoreCase = true)
+                ) {
+                    found.add(key)
+                }
+            }
+            return found
+        }
+
+        /**
+         * 计算完整音频体积下限（过滤 6s ~171KB 语音广告与 30s 试听片段）。
+         */
+        fun computeMinAudioBytes(expectedDurationMs: Long): Long {
+            val scaledFloor = ((expectedDurationMs / 1000.0) * 4_000.0).toLong()
+            return minOf(600_000L, maxOf(320_000L, scaledFloor))
+        }
 
         fun parseLxScriptHeader(
             scriptContent: String,
@@ -451,7 +534,9 @@ class LxScriptHostService(
         }
 
         val summary = when {
-            "flac24bit" in qualities -> "最高 24bit Hi-Res / FLAC"
+            "master" in qualities -> "最高超清母带 Master / Hi-Res"
+            "atmos_plus" in qualities || "atmos" in qualities -> "最高杜比全景声 / Hi-Res"
+            "hires" in qualities || "flac24bit" in qualities -> "最高 24bit Hi-Res / FLAC"
             "flac" in qualities -> "最高无损 FLAC / 320k"
             "320k" in qualities -> "最高极高 320k"
             else -> "Hi-Res / FLAC / 320k"
@@ -459,11 +544,41 @@ class LxScriptHostService(
         return platforms to summary
     }
 
+    /**
+     * 直接返回脚本声明的音质列表（不触发 6 并发 musicUrl 探测，防止 429 限流）。
+     */
+    fun getDeclaredQualities(script: LxScriptItem, song: SongItem? = null): List<String> {
+        val state = runners[script.id]
+        val sources = if (state != null && state.initialized) state.sources else null
+        if (sources != null) {
+            val nativeKey = song?.let { mapNativeLxKeyOrNull(it.source) }
+            if (nativeKey != null) {
+                val cfg = sources.obj(nativeKey)
+                val qList = cfg?.arr("qualitys")?.mapNotNull { it.primitiveStrOrEmpty().takeIf(String::isNotBlank) }.orEmpty()
+                if (qList.isNotEmpty()) return qList
+            }
+            val merged = linkedSetOf<String>()
+            for (key in KNOWN_PLATFORMS) {
+                sources.obj(key)?.arr("qualitys")?.forEach { el ->
+                    el.primitiveStrOrEmpty().takeIf(String::isNotBlank)?.let(merged::add)
+                }
+            }
+            if (merged.isNotEmpty()) return merged.toList()
+        }
+        return ALL_LX_QUALITIES.filter { q ->
+            script.scriptContent.contains("\"$q\"", ignoreCase = true) ||
+                script.scriptContent.contains("'$q'", ignoreCase = true)
+        }.ifEmpty { listOf("flac24bit", "flac", "320k", "128k") }
+    }
+
     private val scriptHealthScore = ConcurrentHashMap<String, Int>()
     private val scriptFailStreak = ConcurrentHashMap<String, Int>()
     private val scriptCooldownUntilMs = ConcurrentHashMap<String, Long>()
     private val _scriptLatencyMs = MutableStateFlow<Map<String, Long>>(emptyMap())
     val scriptLatencyMs: StateFlow<Map<String, Long>> = _scriptLatencyMs.asStateFlow()
+
+    private val _scriptProbeStatus = MutableStateFlow<Map<String, LxScriptProbeStatus>>(emptyMap())
+    val scriptProbeStatus: StateFlow<Map<String, LxScriptProbeStatus>> = _scriptProbeStatus.asStateFlow()
 
     private val scriptPreferredPlatform = ConcurrentHashMap<String, String>()
 
@@ -473,56 +588,168 @@ class LxScriptHostService(
     }
 
     /**
-     * 快速探测单个落雪脚本 API 服务器的网络延迟（毫秒；不可达/超时返回 -1）。
+     * 轻量防短语音广告 / 试听拦截（OkHttp GET + Range: bytes=0-0，只读响应头后立即 close）。
+     * 返回 null 表示放行；返回非空字符串表示拦截原因。
      */
-    suspend fun probeScriptLatency(script: LxScriptItem): Long = withContext(Dispatchers.IO) {
-        val candidateUrl = extractPrimaryApiOrigin(script.scriptContent)
-            ?: script.sourceUrl.takeIf { it.startsWith("http", ignoreCase = true) }
-        if (candidateUrl.isNullOrBlank()) {
-            val t0 = System.currentTimeMillis()
-            val ok = runCatching { withTimeoutOrNull(5_000L) { ensureScriptInitialized(script) } != null }
-                .getOrDefault(false)
-            val cost = if (ok) (System.currentTimeMillis() - t0).coerceAtLeast(1L) else -1L
-            recordScriptLatency(script.id, cost)
-            return@withContext cost
+    fun validateAudioStreamSize(url: String, expectedDurationMs: Long): String? {
+        if (url.isBlank() || !url.startsWith("http", ignoreCase = true)) {
+            return "音频链接无效"
         }
+        val lower = url.lowercase()
         val probeClient = httpClient.newBuilder()
-            .connectTimeout(3500, TimeUnit.MILLISECONDS)
-            .readTimeout(3500, TimeUnit.MILLISECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
             .build()
-        val t0 = System.currentTimeMillis()
-        val latency = try {
-            val req = Request.Builder()
-                .url(candidateUrl)
-                .header("User-Agent", LX_USER_AGENT)
-                .head()
-                .build()
-            probeClient.newCall(req).execute().use {
-                (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", BROWSER_PROBE_UA)
+            .header("Range", "bytes=0-0")
+            .apply {
+                when {
+                    lower.contains("126.net") || lower.contains("163.com") -> header("Referer", "https://music.163.com/")
+                    lower.contains("qq.com") || lower.contains("qqmusic") -> header("Referer", "https://y.qq.com/")
+                    lower.contains("bilivideo") || lower.contains("bilibili") -> header("Referer", "https://www.bilibili.com/")
+                    lower.contains("kuwo.cn") -> header("Referer", "https://www.kuwo.cn/")
+                    lower.contains("kugou.com") -> header("Referer", "https://www.kugou.com/")
+                    lower.contains("migu.cn") -> header("Referer", "https://music.migu.cn/")
+                }
+            }
+            .get()
+            .build()
+
+        return try {
+            probeClient.newCall(req).execute().use { resp ->
+                if (resp.code == 405 || resp.code == 416) return null
+                if (resp.code >= 400) return "音频链接不可用 (HTTP ${resp.code})"
+                val ctype = resp.header("Content-Type").orEmpty().lowercase()
+                if (ctype.contains("text/html") || ctype.contains("application/json") || ctype.startsWith("text/plain")) {
+                    return "返回了错误页面而非音频流"
+                }
+                if (expectedDurationMs < 60_000L) return null
+                val contentRange = resp.header("Content-Range")
+                val rangeTotal = contentRange?.substringAfter('/')?.trim()?.toLongOrNull()
+                val totalBytes = rangeTotal
+                    ?: if (resp.code == 200) resp.header("Content-Length")?.toLongOrNull() ?: 0L else 0L
+                if (totalBytes <= 0L) return null
+                val minBytes = computeMinAudioBytes(expectedDurationMs)
+                if (totalBytes < minBytes) {
+                    val kb = maxOf(1L, totalBytes / 1024L)
+                    return "返回了短提示音频/试听（仅 ${kb} KB），可能公益额度已用完或需赞助版卡密"
+                }
+                null
             }
         } catch (_: Throwable) {
-            -1L
+            // 网络超时/严格 CDN 不误杀
+            null
         }
-        recordScriptLatency(script.id, latency)
-        latency
     }
 
-    private fun extractPrimaryApiOrigin(scriptContent: String): String? {
-        val ignoredHosts = setOf(
-            "github.com", "raw.githubusercontent.com", "gitee.com",
-            "music.163.com", "y.qq.com", "www.kugou.com", "www.kuwo.cn", "music.migu.cn",
-            "example.com", "localhost", "127.0.0.1"
-        )
-        for (m in SCRIPT_ENDPOINT_URL_REGEX.findAll(scriptContent)) {
-            val raw = m.value.trimEnd('\'', '"', ',', ';', ')', '}', '`')
-            val uri = runCatching { java.net.URI(raw) }.getOrNull() ?: continue
-            val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: continue
-            if (host in ignoredHosts) continue
-            val scheme = uri.scheme?.lowercase() ?: "https"
-            val portPart = if (uri.port > 0) ":${uri.port}" else ""
-            return "$scheme://$host$portPart/"
+    /**
+     * 真实探测单个落雪脚本可用性与延迟：
+     * 初始化 -> 真实调用一次 musicUrl -> 复用 validateAudioStreamSize 拦截 6s 语音广告/试听；
+     * 若被拦截直接返回 Failed(reason)，绝不误报绿灯。
+     */
+    suspend fun probeScriptLatency(script: LxScriptItem): Long = withContext(Dispatchers.IO) {
+        val t0 = System.currentTimeMillis()
+        val state = try {
+            withTimeoutOrNull(8_000L) { ensureScriptInitialized(script) }
+        } catch (ex: Throwable) {
+            val reason = ex.message?.takeIf(String::isNotBlank) ?: "脚本初始化失败"
+            _scriptProbeStatus.update { it + (script.id to LxScriptProbeStatus.Failed(reason)) }
+            recordScriptLatency(script.id, -1L)
+            return@withContext -1L
         }
-        return null
+        if (state == null || state.sources == null) {
+            val reason = "脚本初始化超时或未声明音源"
+            _scriptProbeStatus.update { it + (script.id to LxScriptProbeStatus.Failed(reason)) }
+            recordScriptLatency(script.id, -1L)
+            return@withContext -1L
+        }
+
+        val testSong = SongItem(
+            id = "186016",
+            name = "晴天",
+            artists = listOf(ArtistItem(name = "周杰伦")),
+            album = AlbumItem(name = "叶惠美"),
+            durationMs = 269_000L,
+            source = "netease",
+            qqSongMid = "0039MnYb0qxYhV",
+            kuwoRid = "228908"
+        )
+        val (url, _) = getMusicUrlForScript(script, testSong, "320k")
+        if (url.isNullOrBlank()) {
+            val reason = "无法解析测试曲目直链（可能接口异常或需要卡密）"
+            _scriptProbeStatus.update { it + (script.id to LxScriptProbeStatus.Failed(reason)) }
+            recordScriptLatency(script.id, -1L)
+            return@withContext -1L
+        }
+        val rejectReason = validateAudioStreamSize(url, expectedDurationMs = 240_000L)
+        if (rejectReason != null) {
+            _scriptProbeStatus.update { it + (script.id to LxScriptProbeStatus.Failed(rejectReason)) }
+            recordScriptLatency(script.id, -1L)
+            return@withContext -1L
+        }
+        val cost = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+        _scriptProbeStatus.update { it + (script.id to LxScriptProbeStatus.Success(cost)) }
+        recordScriptLatency(script.id, cost)
+        cost
+    }
+
+    /**
+     * 保存/更新脚本卡密：
+     * - 在线脚本：拼接 ?key= 并带官方 UA 拉取赞助版脚本（拒绝 JSON/HTML 报错响应）
+     * - 本地脚本：正则替换内联 API_KEY 常量
+     */
+    suspend fun updateScriptApiKey(script: LxScriptItem, rawKey: String): Result<LxScriptItem> = withContext(Dispatchers.IO) {
+        val trimmedKey = rawKey.trim()
+        if (trimmedKey.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("卡密不能为空"))
+        }
+        if (script.sourceUrl.isNotBlank()) {
+            val parsedUrl = script.sourceUrl.toHttpUrlOrNull()
+                ?: return@withContext Result.failure(IllegalArgumentException("脚本来源 URL 无效"))
+            val newUrl = parsedUrl.newBuilder()
+                .setQueryParameter("key", trimmedKey)
+                .build()
+                .toString()
+            return@withContext runCatching {
+                val req = Request.Builder()
+                    .url(newUrl)
+                    .header("User-Agent", "lx-music-desktop/2.0.0")
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    val rawBytes = resp.body?.bytes() ?: ByteArray(0)
+                    val bodyText = decodeScriptBytes(rawBytes)
+                    val trimmed = bodyText.trimStart()
+                    if (!resp.isSuccessful || trimmed.startsWith("{") || trimmed.startsWith("<")) {
+                        val errMsg = JsonHelper.parseObjectOrNull(bodyText)?.str("message")
+                            ?.takeIf(String::isNotBlank)
+                            ?: "服务端拒绝（HTTP ${resp.code}），请检查卡密是否有效"
+                        throw IllegalStateException(errMsg)
+                    }
+                    val parsedHeader = parseLxScriptHeader(bodyText, script.name)
+                    script.copy(
+                        name = parsedHeader.name,
+                        version = parsedHeader.version,
+                        author = parsedHeader.author,
+                        description = parsedHeader.description,
+                        sourceUrl = newUrl,
+                        scriptContent = bodyText
+                    )
+                }
+            }
+        }
+        // 本地脚本：替换内联 API_KEY / apiKey / SECRET_KEY
+        val updatedContent = API_KEY_CONST_REGEX.replace(script.scriptContent) { m ->
+            val full = m.value
+            val quote = if (full.endsWith("'")) "'" else "\""
+            val prefix = full.substringBefore('=') + "= "
+            "$prefix$quote$trimmedKey$quote"
+        }
+        Result.success(script.copy(scriptContent = updatedContent))
     }
 
     private fun recordScriptOutcome(scriptId: String, success: Boolean) {
@@ -651,6 +878,11 @@ class LxScriptHostService(
     ): LxMatchedUrl? {
         val (url, quality) = getMusicUrlForScript(script, song, preferQuality)
         if (url.isNullOrBlank()) return null
+        val sizeReject = validateAudioStreamSize(url, song.durationMs)
+        if (sizeReject != null) {
+            _scriptProbeStatus.update { it + (script.id to LxScriptProbeStatus.Failed(sizeReject)) }
+            return null
+        }
         if (urlValidator != null && !urlValidator(url)) return null
         return LxMatchedUrl(url = url, quality = quality, scriptName = script.name)
     }
@@ -837,7 +1069,9 @@ class LxScriptHostService(
 
         try {
             val method = options?.str("method")?.uppercase()?.ifBlank { "GET" } ?: "GET"
-            val timeoutMs = options?.int("timeout", 10_000)?.coerceIn(1500, 15_000) ?: 10_000
+            val rawTimeout = options?.int("timeout", 10_000) ?: 10_000
+            val timeoutMs = (if (rawTimeout in 1..60) rawTimeout * 1000 else rawTimeout).coerceIn(3_000, 30_000)
+            val followMax = options?.int("follow_max", -1) ?: -1
 
             val reqBuilder = Request.Builder().url(url.trim())
             var contentType: String? = null
@@ -895,6 +1129,12 @@ class LxScriptHostService(
             val perCallClient = httpClient.newBuilder()
                 .connectTimeout(minOf(timeoutMs.toLong(), 8_000L), TimeUnit.MILLISECONDS)
                 .readTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+                .apply {
+                    if (followMax == 0) {
+                        followRedirects(false)
+                        followSslRedirects(false)
+                    }
+                }
                 .build()
 
             val httpStartMs = System.currentTimeMillis()
@@ -1314,8 +1554,11 @@ class LxScriptHostService(
         source: String,
         preferQuality: String
     ): List<String> {
-        val order = when (preferQuality) {
-            "flac24bit" -> listOf("flac24bit", "flac", "320k", "128k")
+        val order = when (preferQuality.lowercase()) {
+            "master" -> listOf("master", "atmos_plus", "atmos", "hires", "flac24bit", "flac", "320k", "128k")
+            "atmos_plus" -> listOf("atmos_plus", "atmos", "hires", "flac24bit", "flac", "320k", "128k")
+            "atmos" -> listOf("atmos", "hires", "flac24bit", "flac", "320k", "128k")
+            "hires", "flac24bit" -> listOf("hires", "flac24bit", "flac", "320k", "128k")
             "flac" -> listOf("flac", "320k", "128k")
             "320k" -> listOf("320k", "128k")
             else -> listOf("128k")
@@ -1327,8 +1570,7 @@ class LxScriptHostService(
             result.add(q)
         }
         if (result.isEmpty()) {
-            val anySupported = listOf("flac24bit", "flac", "320k", "128k")
-                .firstOrNull { hasArrayValue(srcCfg, "qualitys", it) }
+            val anySupported = ALL_LX_QUALITIES.firstOrNull { hasArrayValue(srcCfg, "qualitys", it) }
             if (anySupported != null) result.add(anySupported)
         }
         return result
@@ -1339,8 +1581,16 @@ class LxScriptHostService(
         val interval = String.format("%02d:%02d", dur / 60000L, (dur % 60000L) / 1000L)
         val albumName = song.album.name
         val albumId = if (song.album.id > 0L) song.album.id.toString() else ""
+        val songMidStr = when (source) {
+            "tx" -> song.qqSongMid.orEmpty()
+            "kg" -> getKugouHashForQuality(song, quality, strict = false)
+            "kw" -> song.kuwoRid.orEmpty()
+            "mg" -> song.miguCopyrightId.orEmpty()
+            else -> if (song.numericId > 0L) song.numericId.toString() else song.id
+        }
 
         return buildJsonObject {
+            put("id", songMidStr)
             put("name", song.name)
             put("singer", song.artists.mapNotNull { it.name.takeIf(String::isNotBlank) }.joinToString("、"))
             put("album", albumName)
@@ -1349,17 +1599,22 @@ class LxScriptHostService(
             put("source", source)
             put("interval", interval)
             put("img", song.picUrl)
+            put("songmid", songMidStr)
+            put("meta", buildJsonObject {
+                put("songId", songMidStr)
+                put("albumName", albumName)
+                if (source == "tx") put("strMediaMid", song.qqSongMid.orEmpty())
+                if (source == "kg") put("hash", songMidStr)
+                if (source == "mg") put("copyrightId", song.miguCopyrightId.orEmpty())
+            })
 
             when (source) {
                 "tx" -> {
-                    put("songmid", song.qqSongMid.orEmpty())
                     put("strMediaMid", song.qqSongMid.orEmpty())
                     if (song.qqSongId > 0L) put("songId", song.qqSongId)
                 }
                 "kg" -> {
-                    val activeHash = getKugouHashForQuality(song, quality, strict = false)
-                    put("hash", activeHash)
-                    put("songmid", activeHash)
+                    put("hash", songMidStr)
                     put("_types", buildJsonObject {
                         song.kugouHash?.takeIf(String::isNotBlank)?.let { h ->
                             put("128k", buildJsonObject { put("size", ""); put("hash", h) })
@@ -1372,30 +1627,23 @@ class LxScriptHostService(
                         }
                         song.kugouResHash?.takeIf(String::isNotBlank)?.let { h ->
                             put("flac24bit", buildJsonObject { put("size", ""); put("hash", h) })
+                            put("hires", buildJsonObject { put("size", ""); put("hash", h) })
                         }
                     })
-                }
-                "kw" -> {
-                    put("songmid", song.kuwoRid.orEmpty())
                 }
                 "mg" -> {
                     val cid = song.miguCopyrightId.orEmpty()
                     put("copyrightId", cid)
-                    put("songmid", cid)
                     put("id", song.miguContentId?.takeIf(String::isNotBlank) ?: cid)
                     put("lrcUrl", song.miguLrcUrl.orEmpty())
-                }
-                else -> {
-                    if (song.numericId > 0L) put("songmid", song.numericId) else put("songmid", song.id)
                 }
             }
 
             if (source != "kg") {
                 put("_types", buildJsonObject {
-                    put("128k", buildJsonObject { put("size", "") })
-                    put("320k", buildJsonObject { put("size", "") })
-                    put("flac", buildJsonObject { put("size", "") })
-                    put("flac24bit", buildJsonObject { put("size", "") })
+                    ALL_LX_QUALITIES.forEach { q ->
+                        put(q, buildJsonObject { put("size", "") })
+                    }
                 })
             }
         }

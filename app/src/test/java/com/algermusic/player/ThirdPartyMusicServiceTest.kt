@@ -24,7 +24,7 @@ class ThirdPartyMusicServiceTest {
     @Test
     fun metadataBoardsAndCategories_coverAllSixCatalogs() {
         val keys = ThirdPartyMusicService.SOURCE_HUB_CATALOGS.map { it.key }
-        assertEquals(listOf("tx", "wy", "kg", "kw", "mg", "qishui"), keys)
+        assertEquals(listOf("bili", "tx", "wy", "kg", "kw", "mg", "qishui"), keys)
 
         for (key in keys) {
             val meta = ThirdPartyMusicService.getPlatformZoneMeta(key)
@@ -91,7 +91,7 @@ class ThirdPartyMusicServiceTest {
         assertEquals("稻香", song.name)
         assertEquals("FLAC", song.nativeQualityHint)
         assertEquals(223_000L, song.durationMs)
-        assertEquals("https://img2.kuwo.cn/star/albumcover/120/24/98/12345.jpg", song.picUrl)
+        assertEquals("https://img2.kuwo.cn/star/albumcover/500/24/98/12345.jpg", song.picUrl)
     }
 
     @Test

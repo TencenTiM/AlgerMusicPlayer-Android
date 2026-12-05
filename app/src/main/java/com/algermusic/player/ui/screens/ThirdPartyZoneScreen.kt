@@ -282,7 +282,26 @@ fun ThirdPartyZoneScreen(
                             }
                         }
 
-                        // 曲库切换行（6 大原生曲库）
+                        val visibleCatalogs = remember(state.activeForceSource, lxScripts) {
+                            val declared = if (state.activeForceSource.startsWith("lx:", ignoreCase = true)) {
+                                val sid = state.activeForceSource.substringAfter("lx:")
+                                lxScripts.firstOrNull { it.id == sid }?.let { s ->
+                                    com.algermusic.player.data.unblock.LxScriptHostService.extractStaticDeclaredPlatforms(s.scriptContent)
+                                }.orEmpty()
+                            } else if (state.activeForceSource == "lx_all" || state.activeForceSource == "lxmusic") {
+                                lxScripts.filter { it.enabled }.flatMap { s ->
+                                    com.algermusic.player.data.unblock.LxScriptHostService.extractStaticDeclaredPlatforms(s.scriptContent)
+                                }.distinct()
+                            } else emptyList()
+                            val allowedKeys = ThirdPartyMusicService.catalogsForSource(
+                                sourceKey = state.activeForceSource,
+                                lxSupportedPlatforms = declared
+                            ).toSet()
+                            ThirdPartyMusicService.SOURCE_HUB_CATALOGS.filter { it.key in allowedKeys }
+                                .ifEmpty { ThirdPartyMusicService.SOURCE_HUB_CATALOGS }
+                        }
+
+                        // 曲库切换行（按当前所选通道严格隔离曲库）
                         Text(
                             text = "浏览曲库",
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
@@ -294,7 +313,7 @@ fun ThirdPartyZoneScreen(
                             contentPadding = PaddingValues(horizontal = 12.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            items(ThirdPartyMusicService.SOURCE_HUB_CATALOGS, key = { it.key }) { cat ->
+                            items(visibleCatalogs, key = { it.key }) { cat ->
                                 val catMeta = ThirdPartyMusicService.getPlatformZoneMeta(cat.key)
                                 val catAccent = parseHexColor(catMeta.accentHex, EmeraldAccent)
                                 SourceHubChip(

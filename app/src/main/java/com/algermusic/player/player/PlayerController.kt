@@ -98,6 +98,29 @@ class PlayerController(
     companion object {
         private const val PREFETCH_TTL_MS = 10 * 60_000L
         const val SLEEP_TIMER_AFTER_CURRENT_SONG = -1
+
+        /**
+         * 判断用户是否指定了「单一外部音源」（如 kuwo / bilibili / qishui / lx:<id> 等）。
+         * 严格单源锁定：若该音源不可用，直接报错提示，严禁静默回退到网易云官方 VIP 试听流。
+         */
+        fun isExplicitSingleSource(sourceKey: String?): Boolean {
+            val k = sourceKey?.trim()?.lowercase().orEmpty()
+            return k.isNotEmpty() && k !in setOf("auto", "unblock_all", "builtin_all", "lx_all", "lxmusic")
+        }
+
+        private fun formatExplicitSourceLabel(sourceKey: String): String = when (sourceKey.lowercase()) {
+            "netease" -> "网易云官方"
+            "bilibili" -> "B 站音频"
+            "qishui" -> "汽水音乐"
+            "kuwo" -> "酷我"
+            "kugou" -> "酷狗"
+            "qq" -> "QQ 音乐"
+            "migu" -> "咪咕"
+            "gdmusic" -> "GD 音乐台"
+            "pyncmd" -> "PYNCMD"
+            "custom" -> "自定义音源"
+            else -> if (sourceKey.startsWith("lx:", ignoreCase = true)) "落雪自定义音源" else sourceKey
+        }
         const val SLEEP_TIMER_AFTER_SONG_SENTINEL_MS = -1L
 
         /**
@@ -984,12 +1007,17 @@ class PlayerController(
                 val resolved = resolution?.stream
                 if (resolved == null || resolved.url.isBlank()) {
                     if (startedStream != null) return@launch
+                    val failMsg = if (isExplicitSingleSource(activePlatform)) {
+                        "指定音源「${formatExplicitSourceLabel(activePlatform!!)}」暂不可用，请切换其他音源或检查卡密"
+                    } else {
+                        "未能获取到《${song.name}》的可播放音源"
+                    }
                     _uiState.update {
                         it.copy(
                             isBuffering = false,
                             isPlaying = false,
                             qualityBadge = "无可用音源",
-                            statusMessage = "未能获取到《${song.name}》的可播放音源"
+                            statusMessage = failMsg
                         )
                     }
                     return@launch
@@ -1183,6 +1211,11 @@ class PlayerController(
                     ResolvedPlayableStream(res.url, res.platform, badge, level, kbps, res.sizeBytes)
                 )
             }
+            // 严格单源锁定：用户显式指定单一音源时，解析失败直接中止，绝不静默回退到官方 VIP
+            if (isExplicitSingleSource(forcePlatform)) {
+                Log.w("UnblockTrace", "explicit single source '$forcePlatform' failed for ${song.name}, refusing silent fallback")
+                return null
+            }
         }
 
         // 2.4 汽水音乐三层试听识别 + 自动第三方完整版解灰
@@ -1340,8 +1373,8 @@ class PlayerController(
             }
         }
 
-        if (forcePlatform.equals("netease", ignoreCase = true) && officialStream != null) {
-            return StreamResolution(officialStream)
+        if (forcePlatform.equals("netease", ignoreCase = true)) {
+            return officialStream?.let { StreamResolution(it) }
         }
 
         // 5. 官方返回无版权或试听片段时，回落第三方多源解灰

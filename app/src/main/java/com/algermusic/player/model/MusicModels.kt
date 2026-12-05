@@ -149,6 +149,14 @@ object ImageUriHelper {
         if (value.startsWith("//")) value = "https:$value"
         if (value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true)) {
             if (value.endsWith("/") || value.endsWith("/img", ignoreCase = true)) return fallback
+            // 酷我 kwcdn.kuwo.cn 转 HTTPS 会触发 SSLPeerUnverifiedException，统一归一化到 https://*.kuwo.cn 并升级 500×500 高清封面
+            if (value.contains("kuwo.cn", ignoreCase = true)) {
+                value = value
+                    .replace("http://", "https://", ignoreCase = true)
+                    .replace(".kwcdn.kuwo.cn/", ".kuwo.cn/", ignoreCase = true)
+                    .replace("/star/albumcover/120/", "/star/albumcover/500/", ignoreCase = true)
+                    .replace("/star/albumcover/240/", "/star/albumcover/500/", ignoreCase = true)
+            }
             return value
         }
         if (value.startsWith("content://", ignoreCase = true) ||

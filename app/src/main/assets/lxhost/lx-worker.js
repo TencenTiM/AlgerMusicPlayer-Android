@@ -10874,10 +10874,17 @@ self.window=self;self.global=self;
       },
       send: (eventName, data) => {
         if (eventName === "inited") {
-          postToHost({
-            type: "initialized",
-            data
-          });
+          if (data && data.status === false) {
+            postToHost({
+              type: "script-error",
+              message: String(data.message || "脚本初始化失败")
+            });
+          } else {
+            postToHost({
+              type: "initialized",
+              data
+            });
+          }
         } else if (eventName === "updateAlert") {
           postLog("info", "[LxScript][updateAlert]", data);
         }

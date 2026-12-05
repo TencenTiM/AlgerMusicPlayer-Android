@@ -132,6 +132,7 @@ class ThirdPartyMusicService(
         private val HTML_ENTITY_HEX = Regex("&#[xX]([0-9a-fA-F]+);")
 
         val SOURCE_HUB_CATALOGS: List<SourceHubTab> = listOf(
+            SourceHubTab("bili", "B站音乐"),
             SourceHubTab("tx", "QQ曲库"),
             SourceHubTab("wy", "网易曲库"),
             SourceHubTab("kg", "酷狗曲库"),
@@ -139,6 +140,52 @@ class ThirdPartyMusicService(
             SourceHubTab("mg", "咪咕曲库"),
             SourceHubTab("qishui", "汽水热歌")
         )
+
+        /**
+         * 严格按源隔离曲库映射（对标 iOS v1.8.30 catalogsForSource）：
+         * 避免选择单一音源时混入其不支持的其他平台曲库。
+         */
+        fun catalogsForSource(
+            sourceKey: String,
+            enabledBuiltinSources: List<String> = emptyList(),
+            lxSupportedPlatforms: List<String> = emptyList()
+        ): List<String> {
+            val key = sourceKey.trim().lowercase()
+            return when {
+                key == "bilibili" || key == "bili" -> listOf("bili")
+                key == "kuwo" -> listOf("kw")
+                key == "qishui" -> listOf("qishui")
+                key == "kugou" -> listOf("kg")
+                key == "migu" -> listOf("mg")
+                key == "qq" -> listOf("tx")
+                key == "pyncmd" -> listOf("wy")
+                key == "gdmusic" -> listOf("kw", "tx", "wy")
+                key.startsWith("lx:") || key == "lx_all" || key == "lxmusic" -> {
+                    val valid = setOf("tx", "wy", "kg", "kw", "mg")
+                    lxSupportedPlatforms.map { it.lowercase() }.filter { it in valid }.distinct()
+                }
+                key == "builtin_all" || key.isBlank() || key == "auto" -> {
+                    val merged = linkedSetOf<String>()
+                    val active = enabledBuiltinSources.ifEmpty {
+                        listOf("bilibili", "kuwo", "qishui", "gdmusic", "pyncmd", "kugou", "qq", "migu")
+                    }
+                    for (src in active) {
+                        when (src.lowercase()) {
+                            "bilibili" -> merged.add("bili")
+                            "kuwo" -> merged.add("kw")
+                            "qishui" -> merged.add("qishui")
+                            "gdmusic" -> merged.addAll(listOf("kw", "tx", "wy"))
+                            "pyncmd" -> merged.add("wy")
+                            "kugou" -> merged.add("kg")
+                            "qq" -> merged.add("tx")
+                            "migu" -> merged.add("mg")
+                        }
+                    }
+                    merged.toList()
+                }
+                else -> listOf("tx", "wy", "kg", "kw", "mg", "qishui")
+            }
+        }
 
         val BUILTIN_SOURCE_TABS: List<SourceHubTab> = listOf(
             SourceHubTab("builtin_all", "⚡ 自带多源并发"),
@@ -195,6 +242,12 @@ class ThirdPartyMusicService(
                 displayName = "汽水音乐专区",
                 description = "同步抖音潮流热歌、精选歌单与病毒式神曲榜，原生无加密音频流秒播",
                 accentHex = "#06B6D4"
+            )
+            "bili", "bilibili" -> PlatformZoneMeta(
+                key = "bili",
+                displayName = "B 站音乐曲库",
+                description = "B 站音乐分区热播与 DASH 音频直连解析，适合无版权/Live/翻唱曲目",
+                accentHex = "#FB7299"
             )
             else -> PlatformZoneMeta(
                 key = sourceKey,
@@ -416,7 +469,10 @@ class ThirdPartyMusicService(
         }
 
         internal fun parseKuwoSongJson(item: JsonObject): SongItem? {
-            val rawRid = item.str("MUSICRID").ifBlank { item.str("rid") }.ifBlank { item.str("id") }
+            val rawRid = item.str("MUSICRID")
+                .ifBlank { item.str("musicrid") }
+                .ifBlank { item.str("rid") }
+                .ifBlank { item.str("id") }
             val rid = rawRid.removePrefix("MUSIC_").trim()
             if (rid.isBlank()) return null
 
@@ -426,17 +482,24 @@ class ThirdPartyMusicService(
             val album = cleanHtml(item.str("ALBUM").ifBlank { item.str("album") })
             val durationSec = item.int("DURATION").takeIf { it > 0 } ?: item.int("duration")
 
-            val rawPic = item.str("web_albumpic_short").ifBlank {
-                item.str("hts_MVPIC").ifBlank { item.str("pic") }
-            }
-            val picUrl = when {
+            val rawPic = listOf(
+                item.str("albumpic"),
+                item.str("pic"),
+                item.str("pic120"),
+                item.str("web_albumpic_short"),
+                item.str("hts_MVPIC"),
+                item.str("musicPic"),
+                item.str("artistPic")
+            ).firstOrNull { it.isNotBlank() }.orEmpty()
+            val assembledPic = when {
                 rawPic.startsWith("http", ignoreCase = true) -> rawPic
-                rawPic.startsWith("120/") || rawPic.startsWith("240/") || rawPic.startsWith("300/") ->
+                rawPic.startsWith("120/") || rawPic.startsWith("240/") || rawPic.startsWith("300/") || rawPic.startsWith("500/") ->
                     "https://img2.kuwo.cn/star/albumcover/$rawPic"
                 rawPic.isNotBlank() && !rawPic.contains("://") ->
-                    "https://img2.kuwo.cn/star/albumcover/300/$rawPic"
+                    "https://img2.kuwo.cn/star/albumcover/500/$rawPic"
                 else -> ""
             }
+            val picUrl = ImageUriHelper.normalize(assembledPic)
 
             val formats = item.str("FORMATS").ifBlank { item.str("formats") }
             val qualityHint = when {
@@ -935,8 +998,24 @@ class ThirdPartyMusicService(
             "douyin" -> "158"
             else -> "16"
         }
-        val url = "http://kbangserver.kuwo.cn/ksong.s?from=pc&fmt=json&pn=0&rn=100&type=bang&data=content&id=$bangId&show_copyright_off=0&pcmp4=1&isbang=1"
-        val root = httpGetJson(url, referer = "https://www.kuwo.cn/") ?: return emptyList()
+        // 酷我 wapi 榜单自带 500×500 高清封面，严控 rn=30（传 >30 会返回 code:-1），两页合并去重得 60 首
+        val page1 = httpGetJson(
+            "http://wapi.kuwo.cn/api/www/bang/bang/musicList?bangId=$bangId&pn=1&rn=30",
+            referer = "https://www.kuwo.cn/"
+        )?.obj("data")?.arr("musicList")
+        val page2 = httpGetJson(
+            "http://wapi.kuwo.cn/api/www/bang/bang/musicList?bangId=$bangId&pn=2&rn=30",
+            referer = "https://www.kuwo.cn/"
+        )?.obj("data")?.arr("musicList")
+        val combined = buildList {
+            page1?.forEach { it.asObjOrNull()?.let(::parseKuwoSongJson)?.let(::add) }
+            page2?.forEach { it.asObjOrNull()?.let(::parseKuwoSongJson)?.let(::add) }
+        }.distinctBy { it.kuwoRid ?: it.id }
+        if (combined.isNotEmpty()) return combined
+
+        // 兜底旧接口
+        val fallbackUrl = "http://kbangserver.kuwo.cn/ksong.s?from=pc&fmt=json&pn=0&rn=60&type=bang&data=content&id=$bangId&show_copyright_off=0&pcmp4=1&isbang=1"
+        val root = httpGetJson(fallbackUrl, referer = "https://www.kuwo.cn/") ?: return emptyList()
         val listArr = root.arr("musiclist") ?: return emptyList()
         return listArr.mapNotNull { it.asObjOrNull()?.let(::parseKuwoSongJson) }
     }

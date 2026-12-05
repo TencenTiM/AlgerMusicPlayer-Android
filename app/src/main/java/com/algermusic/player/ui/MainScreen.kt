@@ -204,6 +204,7 @@ fun MainScreen(
     val appUpdateState by viewModel.appUpdate.collectAsState()
     val sourceLatencies by viewModel.sourceLatencyMsFlow.collectAsState()
     val lxScriptLatencies by viewModel.lxScriptLatencyMsFlow.collectAsState()
+    val lxScriptProbeStatuses by viewModel.lxScriptProbeStatusFlow.collectAsState()
     val isProbingLatencies by viewModel.isProbingSourceLatencies.collectAsState()
     val isDarkTheme = LocalIsDarkTheme.current
 
@@ -1291,14 +1292,16 @@ fun MainScreen(
                             activeScriptId = settings.activeLxMusicApiId,
                             state = lxScriptsState,
                             scriptLatencies = lxScriptLatencies,
+                            probeStatuses = lxScriptProbeStatuses,
                             onBack = { popSubPage() },
                             onImportUri = { viewModel.importLxScriptFromUri(it) },
-                            onImportUrl = { viewModel.importLxScriptFromUrl(it) },
+                            onImportUrl = { url, key -> viewModel.importLxScriptFromUrl(url, key) },
                             onImportText = { viewModel.importLxScriptFromText(it) },
                             onToggleEnabled = { viewModel.toggleLxScriptEnabled(it) },
                             onSetPrimary = { viewModel.setPrimaryLxScript(it) },
                             onDelete = { viewModel.deleteLxScript(it) },
-                            onTestScript = { viewModel.testLxScript(it) }
+                            onTestScript = { viewModel.testLxScript(it) },
+                            onSaveApiKey = { script, key -> viewModel.saveLxScriptApiKey(script, key) }
                         )
 
                         is SubPage.ThirdPartyZone -> ThirdPartyZoneScreen(

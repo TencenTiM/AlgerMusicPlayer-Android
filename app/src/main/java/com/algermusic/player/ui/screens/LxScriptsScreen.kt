@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PlayCircleOutline
 import androidx.compose.material.icons.filled.Star
@@ -54,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.algermusic.player.data.unblock.LxScriptHostService
+import com.algermusic.player.data.unblock.LxScriptProbeStatus
 import com.algermusic.player.model.LxScriptItem
 import com.algermusic.player.ui.components.AlgerEmptyState
 import com.algermusic.player.ui.components.AlgerGlassCard
@@ -69,17 +71,20 @@ fun LxScriptsScreen(
     activeScriptId: String,
     state: LxScriptsUiState,
     scriptLatencies: Map<String, Long> = emptyMap(),
+    probeStatuses: Map<String, LxScriptProbeStatus> = emptyMap(),
     onBack: () -> Unit,
     onImportUri: (Uri) -> Unit,
-    onImportUrl: (String) -> Unit,
+    onImportUrl: (String, String) -> Unit,
     onImportText: (String) -> Unit,
     onToggleEnabled: (String) -> Unit,
     onSetPrimary: (String) -> Unit,
     onDelete: (String) -> Unit,
-    onTestScript: (LxScriptItem) -> Unit
+    onTestScript: (LxScriptItem) -> Unit,
+    onSaveApiKey: (LxScriptItem, String) -> Unit = { _, _ -> }
 ) {
     var showUrlDialog by remember { mutableStateOf(false) }
     var showPasteDialog by remember { mutableStateOf(false) }
+    var editingApiKeyScript by remember { mutableStateOf<LxScriptItem?>(null) }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -184,6 +189,11 @@ fun LxScriptsScreen(
                     val isTesting = state.testingScriptId == script.id
                     val cap = state.capabilities[script.id]
                     val testInfo = state.testResults[script.id]
+                    val probeStatus = probeStatuses[script.id]
+                    val probeFailReason = (probeStatus as? LxScriptProbeStatus.Failed)?.reason
+                    val showApiKeyAction = remember(script.scriptContent, script.sourceUrl, probeFailReason) {
+                        LxScriptHostService.scriptSupportsOrNeedsApiKey(script, probeFailReason)
+                    }
 
                     AlgerGlassCard(
                         modifier = Modifier.fillMaxWidth(),
@@ -218,7 +228,17 @@ fun LxScriptsScreen(
                                         }
                                     }
                                     val latencyMs = scriptLatencies[script.id]
-                                    if (latencyMs != null) {
+                                    if (probeStatus is LxScriptProbeStatus.Failed) {
+                                        Surface(color = Color(0xFFEF4444).copy(alpha = 0.15f), shape = RoundedCornerShape(6.dp)) {
+                                            Text(
+                                                text = "异常",
+                                                fontSize = 10.sp,
+                                                color = Color(0xFFEF4444),
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    } else if (latencyMs != null) {
                                         val isTimeout = latencyMs < 0L
                                         val latColor = when {
                                             isTimeout -> Color(0xFFEF4444)
@@ -303,6 +323,13 @@ fun LxScriptsScreen(
                             horizontalArrangement = Arrangement.End,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            if (showApiKeyAction) {
+                                TextButton(onClick = { editingApiKeyScript = script }) {
+                                    Icon(Icons.Filled.Key, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text("填卡密", fontSize = 12.sp)
+                                }
+                            }
                             if (!isPrimary) {
                                 TextButton(onClick = { onSetPrimary(script.id) }) {
                                     Icon(Icons.Filled.Star, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -331,26 +358,38 @@ fun LxScriptsScreen(
 
     if (showUrlDialog) {
         var urlInput by remember { mutableStateOf("") }
+        var keyInput by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showUrlDialog = false },
             shape = RoundedCornerShape(24.dp),
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
             title = { Text("从 URL 导入落雪脚本", fontWeight = FontWeight.Bold) },
             text = {
-                OutlinedTextField(
-                    value = urlInput,
-                    onValueChange = { urlInput = it },
-                    label = { Text("脚本直链 (http/https)") },
-                    placeholder = { Text("https://.../source.js") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = urlInput,
+                        onValueChange = { urlInput = it },
+                        label = { Text("脚本直链 (http/https)") },
+                        placeholder = { Text("https://.../source.js") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = keyInput,
+                        onValueChange = { keyInput = it },
+                        label = { Text("卡密 / API Key（选填）") },
+                        placeholder = { Text("若脚本需要鉴权可在此填写") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        onImportUrl(urlInput)
+                        onImportUrl(urlInput, keyInput)
                         showUrlDialog = false
                     },
                     enabled = urlInput.isNotBlank(),
@@ -360,6 +399,48 @@ fun LxScriptsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showUrlDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
+    editingApiKeyScript?.let { targetScript ->
+        var keyInput by remember(targetScript.id) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { editingApiKeyScript = null },
+            shape = RoundedCornerShape(24.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            title = { Text("配置卡密 / API Key", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "为「${targetScript.name.ifBlank { "未命名音源" }}」填写或更新卡密，保存后将自动重新拉取/写入并验证播放链路。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = keyInput,
+                        onValueChange = { keyInput = it },
+                        label = { Text("卡密 / API Key") },
+                        placeholder = { Text("请输入有效卡密") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSaveApiKey(targetScript, keyInput)
+                        editingApiKeyScript = null
+                    },
+                    enabled = keyInput.isNotBlank(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent)
+                ) { Text("保存并检测") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingApiKeyScript = null }) { Text("取消") }
             }
         )
     }
