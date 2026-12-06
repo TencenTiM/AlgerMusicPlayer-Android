@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LiveTv
@@ -168,13 +169,16 @@ fun LibraryScreen(
     customPlaylists: List<com.algermusic.player.model.CustomPlaylist> = emptyList(),
     onCreateCustomPlaylist: (String) -> Unit = {},
     onOpenCustomPlaylist: (com.algermusic.player.model.CustomPlaylist) -> Unit = {},
-    onImportM3u8Uri: (Uri) -> Unit = {}
+    onImportM3u8Uri: (Uri) -> Unit = {},
+    onImportOnlinePlaylistLink: (String) -> Unit = {}
 ) {
     val primaryColor = MaterialTheme.colorScheme.primary
     val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val tabletMetrics = com.algermusic.player.ui.components.rememberTabletLayoutMetrics()
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
     var newPlaylistName by remember { mutableStateOf("") }
+    var showLinkImportDialog by remember { mutableStateOf(false) }
+    var playlistLinkInput by remember { mutableStateOf("") }
     val m3uImportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri -> if (uri != null) onImportM3u8Uri(uri) }
@@ -553,16 +557,30 @@ fun LibraryScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(onClick = { m3uImportLauncher.launch(arrayOf("audio/x-mpegurl", "audio/mpegurl", "text/*", "*/*")) }) {
-                        Icon(Icons.Filled.FileOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(3.dp))
-                        Text("导入 M3U", fontSize = 12.sp)
-                    }
-                    TextButton(onClick = { showCreatePlaylistDialog = true }) {
-                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(17.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    TextButton(
+                        onClick = { showLinkImportDialog = true },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                    ) {
+                        Icon(Icons.Filled.Link, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(modifier = Modifier.width(2.dp))
-                        Text("新建", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("链接导入", fontSize = 12.sp, maxLines = 1)
+                    }
+                    TextButton(
+                        onClick = { m3uImportLauncher.launch(arrayOf("audio/x-mpegurl", "audio/mpegurl", "text/*", "*/*")) },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                    ) {
+                        Icon(Icons.Filled.FileOpen, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(2.dp))
+                        Text("M3U", fontSize = 12.sp, maxLines = 1)
+                    }
+                    TextButton(
+                        onClick = { showCreatePlaylistDialog = true },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                    ) {
+                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(1.dp))
+                        Text("新建", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                     }
                 }
             }
@@ -743,6 +761,47 @@ fun LibraryScreen(
             }
         }
     }
+    }
+
+    if (showLinkImportDialog) {
+        AlertDialog(
+            onDismissRequest = { showLinkImportDialog = false },
+            title = { Text("导入在线歌单链接", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "支持网易云音乐、QQ 音乐、汽水音乐、酷我音乐的歌单链接或分享文案（自动解析短链与去中文粘连）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = playlistLinkInput,
+                        onValueChange = { playlistLinkInput = it },
+                        placeholder = { Text("粘贴分享文案或歌单链接...") },
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val raw = playlistLinkInput.trim()
+                        if (raw.isNotBlank()) {
+                            onImportOnlinePlaylistLink(raw)
+                            playlistLinkInput = ""
+                            showLinkImportDialog = false
+                        }
+                    },
+                    enabled = playlistLinkInput.isNotBlank()
+                ) {
+                    Text("开始导入", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLinkImportDialog = false }) { Text("取消") }
+            }
+        )
     }
 
     if (showCreatePlaylistDialog) {

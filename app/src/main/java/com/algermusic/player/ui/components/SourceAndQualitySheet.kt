@@ -78,24 +78,14 @@ fun SourceAndQualitySheet(
         }
     }
 
-    LaunchedEffect(Unit) {
-        if (sourceLatencies.isEmpty() && !isProbingLatencies) {
-            onProbeLatencies()
-        }
-    }
-
+    // 严禁在弹窗打开时自动触发全量并发测速风暴（对标 iOS v1.8.35 流畅度规范），
+    // 直接展示缓存延迟，仅在用户手动点击「刷新」按钮时触发测速。
     val baseOptions = listOf(
         null to "自动多源并发竞速 (推荐)",
         "netease" to "网易云官方直连",
         "bilibili" to "B 站音频 (DASH)",
         "qishui" to "汽水音乐",
-        "kuwo" to "酷我音乐无损",
-        "gdmusic" to "GD 多源无损库",
-        "pyncmd" to "PyNCMD 镜像解析",
-        "kugou" to "酷狗音乐",
-        "migu" to "咪咕音乐",
-        "qq" to "QQ 音乐通道",
-        "joox" to "JOOX"
+        "kuwo" to "酷我音乐"
     )
     val lxOptions = if (lxScripts.isNotEmpty()) {
         listOf("lxmusic" to "落雪脚本自动竞速") + lxScripts.map { script ->

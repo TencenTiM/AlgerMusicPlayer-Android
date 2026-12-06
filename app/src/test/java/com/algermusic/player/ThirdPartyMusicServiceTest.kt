@@ -13,7 +13,7 @@ class ThirdPartyMusicServiceTest {
     fun expandForcePlatformList_handlesAllHubModes() {
         assertEquals(listOf("lxmusic"), ThirdPartyMusicService.expandForcePlatformList("lx_all"))
         assertEquals(
-            listOf("gdmusic", "pyncmd", "kuwo", "kugou", "migu"),
+            listOf("bilibili", "qishui", "kuwo"),
             ThirdPartyMusicService.expandForcePlatformList("builtin_all")
         )
         assertEquals(listOf("lx:custom_1"), ThirdPartyMusicService.expandForcePlatformList("lx:custom_1"))

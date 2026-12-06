@@ -80,7 +80,7 @@ class AudioSourceHandoverV1830Test {
             listOf("tx", "kw"),
             ThirdPartyMusicService.catalogsForSource("lx:1", lxSupportedPlatforms = listOf("tx", "kw"))
         )
-        assertTrue(ThirdPartyMusicService.catalogsForSource("builtin_all").size >= 5)
+        assertEquals(listOf("bili", "qishui", "kw"), ThirdPartyMusicService.catalogsForSource("builtin_all"))
     }
 
     @Test

@@ -167,7 +167,7 @@ class ThirdPartyMusicService(
                 key == "builtin_all" || key.isBlank() || key == "auto" -> {
                     val merged = linkedSetOf<String>()
                     val active = enabledBuiltinSources.ifEmpty {
-                        listOf("bilibili", "kuwo", "qishui", "gdmusic", "pyncmd", "kugou", "qq", "migu")
+                        listOf("bilibili", "qishui", "kuwo")
                     }
                     for (src in active) {
                         when (src.lowercase()) {
@@ -189,11 +189,9 @@ class ThirdPartyMusicService(
 
         val BUILTIN_SOURCE_TABS: List<SourceHubTab> = listOf(
             SourceHubTab("builtin_all", "⚡ 自带多源并发"),
-            SourceHubTab("gdmusic", "GD 音乐台"),
-            SourceHubTab("pyncmd", "PyNCMD (网易无损)"),
-            SourceHubTab("kuwo", "酷我自带源"),
-            SourceHubTab("kugou", "酷狗自带源"),
-            SourceHubTab("migu", "咪咕自带源")
+            SourceHubTab("bilibili", "B 站音频"),
+            SourceHubTab("qishui", "汽水音乐"),
+            SourceHubTab("kuwo", "酷我自带源")
         )
 
         fun expandForcePlatformList(forcePlatform: String?): List<String> {
@@ -201,7 +199,7 @@ class ThirdPartyMusicService(
             if (normalized.isBlank()) return emptyList()
             return when (normalized.lowercase()) {
                 "lx_all" -> listOf("lxmusic")
-                "builtin_all" -> listOf("gdmusic", "pyncmd", "kuwo", "kugou", "migu")
+                "builtin_all" -> listOf("bilibili", "qishui", "kuwo")
                 else -> listOf(normalized)
             }
         }
@@ -418,6 +416,9 @@ class ThirdPartyMusicService(
         internal fun parseKugouSongJson(item: JsonObject): SongItem? {
             val hash = item.str("hash").ifBlank { item.str("Hash") }
             if (hash.isBlank()) return null
+            // 过滤酷狗下架/不可播曲目（privilege >= 10）
+            val privilege = item.int("privilege", -1).takeIf { it >= 0 } ?: item.int("Privilege", -1)
+            if (privilege >= 10) return null
 
             var songName = cleanHtml(item.str("songname").ifBlank { item.str("SongName") })
             var singerName = cleanHtml(item.str("singername").ifBlank { item.str("SingerName") })
@@ -468,13 +469,24 @@ class ThirdPartyMusicService(
             )
         }
 
-        internal fun parseKuwoSongJson(item: JsonObject): SongItem? {
+        internal fun parseKuwoSongJson(item: JsonObject, freeOnly: Boolean = false): SongItem? {
             val rawRid = item.str("MUSICRID")
                 .ifBlank { item.str("musicrid") }
                 .ifBlank { item.str("rid") }
                 .ifBlank { item.str("id") }
             val rid = rawRid.removePrefix("MUSIC_").trim()
             if (rid.isBlank()) return null
+
+            // 酷我下架与 VIP 精准过滤（对标 iOS v1.8.31）
+            val onlineFlag = item.str("online").ifBlank { item.str("ONLINE") }.trim()
+            if (onlineFlag == "0") return null
+            val cannotPlay = item.int("cannotOnlinePlay", 0)
+            if (cannotPlay == 1) return null
+            val isListenFee = item.bool("isListenFee", false) ||
+                item.str("isListenFee").equals("true", ignoreCase = true) ||
+                item.str("isListenFee") == "1" ||
+                item.obj("payInfo")?.str("play")?.trim() == "1111"
+            if (freeOnly && isListenFee) return null
 
             val name = cleanHtml(item.str("SONGNAME").ifBlank { item.str("name") })
             if (name.isBlank()) return null
@@ -516,6 +528,7 @@ class ThirdPartyMusicService(
                 album = AlbumItem(name = album, picUrl = picUrl),
                 picUrl = picUrl,
                 durationMs = durationSec * 1000L,
+                fee = if (isListenFee) 1 else 0,
                 source = "kuwo",
                 kuwoRid = rid,
                 nativeTrackId = rid,
@@ -691,6 +704,24 @@ class ThirdPartyMusicService(
                 else -> rawDur
             }
 
+            // 汽水 VIP 曲目精准打标（fee = 1），便于解灰与标识
+            val commercePaymentType = track.obj("commerce_info")?.int("payment_type", 0)
+                ?: info.obj("commerce_info")?.int("payment_type", 0)
+                ?: item.obj("commerce_info")?.int("payment_type", 0)
+                ?: 0
+            val iconType = track.obj("icon_info")?.str("type")
+                ?.ifBlank { info.obj("icon_info")?.str("type").orEmpty() }
+                ?.ifBlank { item.obj("icon_info")?.str("type").orEmpty() }
+                .orEmpty()
+            val playerType = track.int("player_type", 0).takeIf { it != 0 } ?: info.int("player_type", 0)
+            val onlyVipPlayable = track.bool("only_vip_playable", false) ||
+                info.bool("only_vip_playable", false) ||
+                track.obj("label_info")?.bool("only_vip_playable", false) == true
+            val isQishuiVip = commercePaymentType != 0 ||
+                iconType.contains("vip", ignoreCase = true) ||
+                playerType == 2 ||
+                onlyVipPlayable
+
             return SongItem(
                 id = "qishui_$trackId",
                 name = name,
@@ -698,6 +729,7 @@ class ThirdPartyMusicService(
                 album = AlbumItem(name = albumName, picUrl = picUrl),
                 picUrl = picUrl,
                 durationMs = durationMs,
+                fee = if (isQishuiVip) 1 else 0,
                 source = "qishui",
                 qishuiTrackId = trackId,
                 nativeTrackId = trackId,
@@ -974,7 +1006,7 @@ class ThirdPartyMusicService(
     private fun getKuwoPlaylistDetail(summary: PlaylistItem): PlaylistItem? {
         val pid = summary.thirdPartyId?.takeIf { it.isNotBlank() } ?: summary.id.toString()
         if (pid.isBlank()) return null
-        val url = "http://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=${enc(pid)}&pn=0&rn=150&encode=utf8&keyset=pl2012&identity=kuwo&pcmp4=1&vipver=MUSIC_9.0.5.0_W1&newver=1"
+        val url = "https://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=${enc(pid)}&pn=0&rn=150&encode=utf8&keyset=pl2012&identity=kuwo&pcmp4=1&vipver=MUSIC_9.0.5.0_W1&newver=1"
         val root = httpGetJson(url, userAgent = OKHTTP_KUWO_UA) ?: return null
         val musicList = root.arr("musiclist") ?: return summary.copy(tracks = emptyList())
         val tracks = musicList.mapNotNull { it.asObjOrNull()?.let(::parseKuwoSongJson) }
@@ -998,18 +1030,23 @@ class ThirdPartyMusicService(
             "douyin" -> "158"
             else -> "16"
         }
-        // 酷我 wapi 榜单自带 500×500 高清封面，严控 rn=30（传 >30 会返回 code:-1），两页合并去重得 60 首
-        val page1 = httpGetJson(
-            "http://wapi.kuwo.cn/api/www/bang/bang/musicList?bangId=$bangId&pn=1&rn=30",
-            referer = "https://www.kuwo.cn/"
-        )?.obj("data")?.arr("musicList")
-        val page2 = httpGetJson(
-            "http://wapi.kuwo.cn/api/www/bang/bang/musicList?bangId=$bangId&pn=2&rn=30",
-            referer = "https://www.kuwo.cn/"
-        )?.obj("data")?.arr("musicList")
+        // 酷我 wapi 榜单自带 500×500 高清封面，严控 rn=30（传 >30 会返回 code:-1），扫描 5 页优先保留免费直播曲目
+        val allPages = (1..5).mapNotNull { pn ->
+            httpGetJson(
+                "http://wapi.kuwo.cn/api/www/bang/bang/musicList?bangId=$bangId&pn=$pn&rn=30",
+                referer = "https://www.kuwo.cn/"
+            )?.obj("data")?.arr("musicList")
+        }
+        val freeCombined = buildList {
+            for (arr in allPages) {
+                arr.forEach { it.asObjOrNull()?.let { obj -> parseKuwoSongJson(obj, freeOnly = true) }?.let(::add) }
+            }
+        }.distinctBy { it.kuwoRid ?: it.id }
+        if (freeCombined.size >= 15) return freeCombined.take(60)
         val combined = buildList {
-            page1?.forEach { it.asObjOrNull()?.let(::parseKuwoSongJson)?.let(::add) }
-            page2?.forEach { it.asObjOrNull()?.let(::parseKuwoSongJson)?.let(::add) }
+            for (arr in allPages.take(2)) {
+                arr.forEach { it.asObjOrNull()?.let { obj -> parseKuwoSongJson(obj, freeOnly = false) }?.let(::add) }
+            }
         }.distinctBy { it.kuwoRid ?: it.id }
         if (combined.isNotEmpty()) return combined
 
@@ -1386,6 +1423,10 @@ class ThirdPartyMusicService(
             cursor = nextCursor
         }
 
+        if (tracks.isEmpty()) {
+            fetchQishuiPlaylistFromSharePage(pid, summary)?.let { return it }
+        }
+
         return summary.copy(
             source = "qishui",
             thirdPartyId = pid,
@@ -1394,6 +1435,79 @@ class ThirdPartyMusicService(
             description = desc,
             creatorName = creatorName.ifBlank { "汽水音乐" },
             trackCount = if (tracks.isNotEmpty()) tracks.size else summary.trackCount,
+            tracks = tracks
+        )
+    }
+
+    suspend fun getQishuiPlaylistDetailWithFallback(pid: String): PlaylistItem? = withContext(Dispatchers.IO) {
+        val stub = PlaylistItem(
+            id = pid.toLongOrNull() ?: pid.hashCode().toLong(),
+            thirdPartyId = pid,
+            source = "qishui",
+            name = "汽水歌单"
+        )
+        val primary = getQishuiPlaylistDetail(stub, maxPages = 5)
+        if (primary != null && primary.tracks.isNotEmpty()) return@withContext primary
+        fetchQishuiPlaylistFromSharePage(pid, stub)
+    }
+
+    /**
+     * 汽水歌单分享页公开兜底（对标 iOS v1.8.36）：
+     * GET https://music.douyin.com/qishui/share/playlist?playlist_id=$pid -> 括号平衡提取 _ROUTER_DATA JSON。
+     */
+    private fun fetchQishuiPlaylistFromSharePage(pid: String, summary: PlaylistItem): PlaylistItem? {
+        val url = "https://music.douyin.com/qishui/share/playlist?playlist_id=${enc(pid)}"
+        val html = runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                )
+                .get()
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use ""
+                resp.body?.string().orEmpty()
+            }
+        }.getOrNull().orEmpty()
+        if (html.isBlank()) return null
+
+        val routerJsonStr = PlaylistLinkImportService.extractBalancedJsonObject(html, "_ROUTER_DATA")
+            ?: return null
+        val routerObj = JsonHelper.parseObjectOrNull(routerJsonStr) ?: return null
+        val loaderData = routerObj.obj("loaderData") ?: return null
+        val pageNode = loaderData.obj("playlist_page")
+            ?: loaderData.values.firstOrNull { it.asObjOrNull()?.obj("playlistInfo") != null }?.asObjOrNull()
+            ?: return null
+
+        val plInfo = pageNode.obj("playlistInfo")
+        val title = plInfo?.str("title")?.ifBlank { plInfo.str("name") }
+            ?.takeIf(String::isNotBlank)?.let(::cleanHtml) ?: summary.name
+        val desc = plInfo?.str("desc")?.ifBlank { plInfo.str("description") }
+            ?.takeIf(String::isNotBlank)?.let(::cleanHtml) ?: summary.description
+        val cover = plInfo?.let(::tryExtractQishuiNodeCover)?.takeIf(String::isNotBlank) ?: summary.coverImgUrl
+        val owner = plInfo?.obj("owner")?.str("nickname")?.takeIf(String::isNotBlank)
+            ?: summary.creatorName.ifBlank { "汽水音乐" }
+
+        val medias = pageNode.arr("medias") ?: plInfo?.arr("medias") ?: return null
+        val tracks = mutableListOf<SongItem>()
+        val seen = HashSet<String>()
+        for (el in medias) {
+            val itemObj = el.asObjOrNull() ?: continue
+            val trackNode = itemObj.obj("entity")?.obj("track") ?: itemObj.obj("track") ?: itemObj
+            val song = parseQishuiTrackJson(trackNode, cover) ?: continue
+            if (seen.add(song.id)) tracks.add(song)
+        }
+        if (tracks.isEmpty()) return null
+        return summary.copy(
+            source = "qishui",
+            thirdPartyId = pid,
+            name = title,
+            coverImgUrl = cover,
+            description = desc,
+            creatorName = owner,
+            trackCount = tracks.size,
             tracks = tracks
         )
     }

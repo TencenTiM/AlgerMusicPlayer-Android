@@ -389,17 +389,17 @@ class PlaybackService : MediaLibraryService() {
 
         val sessionBitmapLoader = CacheBitmapLoader(
             object : BitmapLoader {
-                private val memCache = LruCache<String, Bitmap>(24)
+                private val memCache = LruCache<String, Bitmap>(32)
                 private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
                 private fun buildFallbackLogoBitmap(): Bitmap {
                     memCache.get("__fallback_logo__")?.let { return it }
-                    val size = 512
+                    val size = 220
                     val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
                     val canvas = Canvas(bmp)
                     canvas.drawColor(android.graphics.Color.rgb(20, 42, 36))
                     ContextCompat.getDrawable(this@PlaybackService, R.drawable.ic_alger_logo)?.let { d ->
-                        val pad = 48
+                        val pad = 20
                         d.setBounds(pad, pad, size - pad, size - pad)
                         d.draw(canvas)
                     }
@@ -435,7 +435,7 @@ class PlaybackService : MediaLibraryService() {
                             val req = ImageRequest.Builder(this@PlaybackService)
                                 .data(key)
                                 .allowHardware(false)
-                                .size(600)
+                                .size(220)
                                 .build()
                             val res = SingletonImageLoader.get(this@PlaybackService).execute(req)
                             if (res is SuccessResult) {

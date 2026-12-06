@@ -41,6 +41,12 @@ class AppContainer(context: Context) {
     val qqMusicService = QqMusicService(settingsRepository, okHttpClient)
     val bilibiliService = BilibiliService(settingsRepository, okHttpClient)
     val thirdPartyMusicService = ThirdPartyMusicService(apiClient, qqMusicService, okHttpClient)
+    val playlistLinkImportService = com.algermusic.player.data.api.PlaylistLinkImportService(
+        apiClient = apiClient,
+        qqMusicService = qqMusicService,
+        thirdPartyMusicService = thirdPartyMusicService,
+        baseClient = okHttpClient
+    )
     val lxScriptHostService = LxScriptHostService(appContext, qqMusicService, okHttpClient)
     val unblockService = UnblockMusicService(
         settingsRepo = settingsRepository,

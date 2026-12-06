@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
+import coil3.request.transformations
 import coil3.size.Precision
 import com.algermusic.player.R
 import com.algermusic.player.model.SongItem
@@ -76,6 +77,7 @@ fun CoverArtImage(
                 .data(safeModel)
                 .size(decodeSizePx)
                 .precision(Precision.INEXACT)
+                .transformations(TrimWhiteBorderTransformation)
                 .build()
         } else {
             R.drawable.ic_alger_logo

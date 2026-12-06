@@ -45,6 +45,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.CacheControl
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -72,6 +73,24 @@ sealed interface LxScriptProbeStatus {
     data class Success(val latencyMs: Long) : LxScriptProbeStatus
     data class Failed(val reason: String) : LxScriptProbeStatus
 }
+
+data class LxScriptUpdateAlert(
+    val log: String,
+    val updateUrl: String,
+    val detectedAt: Long = System.currentTimeMillis()
+)
+
+class LxScriptUpdateNeedsBrowserException(
+    val fallbackWebUrl: String,
+    message: String = "该更新地址指向网页下载页，请前往浏览器下载新版脚本"
+) : IllegalStateException(message)
+
+data class LxScriptUpdateResult(
+    val updatedScript: LxScriptItem,
+    val previousVersion: String,
+    val newVersion: String,
+    val contentChanged: Boolean
+)
 
 /**
  * 落雪音源 (LX Music) JS 脚本宿主：
@@ -107,6 +126,113 @@ class LxScriptHostService(
         private val API_KEY_ERROR_KEYWORDS = listOf(
             "卡密", "密钥", "赞助", "鉴权", "授权", "apikey", "api_key", "token", "401", "403"
         )
+        private val HEADER_TAG_URL_PATTERNS = listOf(
+            "updateUrl" to Regex("""@updateUrl\s+(\S+)""", RegexOption.IGNORE_CASE),
+            "downloadUrl" to Regex("""@downloadUrl\s+(\S+)""", RegexOption.IGNORE_CASE),
+            "scriptUrl" to Regex("""@scriptUrl\s+(\S+)""", RegexOption.IGNORE_CASE),
+            "homepage" to Regex("""@homepage\s+(\S+)""", RegexOption.IGNORE_CASE)
+        )
+
+        fun isValidHttpUrl(url: String?): Boolean {
+            val clean = url?.trim().orEmpty()
+            if (clean.isEmpty()) return false
+            val parsed = clean.toHttpUrlOrNull() ?: return false
+            return parsed.scheme.equals("http", ignoreCase = true) ||
+                parsed.scheme.equals("https", ignoreCase = true)
+        }
+
+        private fun looksLikeDirectScriptUrl(url: String): Boolean {
+            val parsed = url.toHttpUrlOrNull() ?: return false
+            val lower = url.lowercase()
+            val path = parsed.encodedPath.lowercase()
+            if (path.endsWith(".js") || path.endsWith(".mjs") || path.endsWith(".txt")) return true
+            if (path.contains("/script/") || path.contains("/raw/")) return true
+            val host = parsed.host.lowercase()
+            if (host == "raw.githubusercontent.com" || host == "cdn.jsdelivr.net") return true
+            val queryNames = parsed.queryParameterNames.map { it.lowercase() }
+            if (queryNames.any { it == "key" || it == "apikey" || it == "api_key" || it == "token" }) return true
+            return lower.contains(".js?") || lower.contains(".mjs?")
+        }
+
+        /**
+         * 从脚本头部注释提取更新链接：依次匹配 @updateUrl、@downloadUrl、@scriptUrl、@homepage。
+         * 仅对 @homepage 做直链特征校验，避免把普通项目介绍页当成脚本直链。
+         */
+        fun extractHeaderUpdateURL(scriptContent: String): String {
+            val header = scriptContent.take(2_500)
+            for ((tag, regex) in HEADER_TAG_URL_PATTERNS) {
+                val matched = regex.find(header)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                    .trimEnd('*', '/', ')', ']', ',', ';')
+                if (!isValidHttpUrl(matched)) continue
+                if (tag == "homepage" && !looksLikeDirectScriptUrl(matched)) continue
+                return matched
+            }
+            return ""
+        }
+
+        /**
+         * 更新链接优先级（对标 iOS v1.8.35）：
+         * sourceUrl > 头部注释 @updateUrl/@downloadUrl/@scriptUrl/@homepage > updateAlert.updateUrl（不做后缀预过滤）
+         */
+        fun effectiveUpdateURL(
+            sourceUrl: String,
+            scriptContent: String,
+            updateAlert: LxScriptUpdateAlert?
+        ): String {
+            sourceUrl.trim().takeIf { isValidHttpUrl(it) }?.let { return it }
+            extractHeaderUpdateURL(scriptContent).takeIf { it.isNotEmpty() }?.let { return it }
+            updateAlert?.updateUrl?.trim()?.takeIf { isValidHttpUrl(it) }?.let { return it }
+            return ""
+        }
+
+        fun isHtmlWebPage(text: String): Boolean {
+            val head = text.trimStart().take(300).lowercase()
+            return head.contains("<!doctype html") || head.contains("<html") || head.contains("<head")
+        }
+
+        fun extractInlineApiKey(scriptContent: String): String? {
+            return API_KEY_CONST_REGEX.find(scriptContent)?.groupValues?.getOrNull(1)?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        }
+
+        /**
+         * 原地更新/覆盖时自动保留原有卡密：
+         * 1. 旧 sourceUrl 带 ?key= 且新 URL 未带时自动拼接；
+         * 2. 旧脚本存在非空内联 API_KEY 且新脚本为空占位符时自动正则回填。
+         */
+        fun preserveApiKeyInUpdatedScript(
+            oldScript: LxScriptItem,
+            newContent: String,
+            newSourceUrl: String
+        ): Pair<String, String> {
+            var finalUrl = newSourceUrl.trim()
+            val oldKeyParam = oldScript.sourceUrl.toHttpUrlOrNull()?.queryParameter("key")?.trim()
+            if (!oldKeyParam.isNullOrEmpty() && finalUrl.isNotEmpty()) {
+                val parsedNew = finalUrl.toHttpUrlOrNull()
+                if (parsedNew != null && parsedNew.queryParameter("key").isNullOrBlank()) {
+                    finalUrl = parsedNew.newBuilder()
+                        .setQueryParameter("key", oldKeyParam)
+                        .build()
+                        .toString()
+                }
+            }
+            var finalContent = newContent
+            val oldInlineKey = extractInlineApiKey(oldScript.scriptContent)
+            if (!oldInlineKey.isNullOrEmpty()) {
+                finalContent = API_KEY_CONST_REGEX.replace(finalContent) { m ->
+                    val existingVal = m.groupValues.getOrNull(1)?.trim().orEmpty()
+                    if (existingVal.isNotEmpty()) {
+                        m.value
+                    } else {
+                        val full = m.value
+                        val quote = if (full.endsWith("'")) "'" else "\""
+                        val prefix = full.substringBefore('=') + "= "
+                        "$prefix$quote$oldInlineKey$quote"
+                    }
+                }
+            }
+            return finalContent to finalUrl
+        }
 
         /**
          * 智能解码本地 SAF 导入的 .js 脚本字节（UTF-8 -> UTF-16 -> GB18030 -> ISO-8859-1），并剥离 UTF-8 BOM。
@@ -277,12 +403,20 @@ class LxScriptHostService(
     fun removeScriptRunner(scriptId: String) {
         if (scriptId.isBlank()) return
         runners.remove(scriptId)
+        _scriptUpdateAlerts.update { it - scriptId }
+        _verifiedPlatformsByScript.update { it - scriptId }
+        _lastFailureReasonByScript.update { it - scriptId }
         if (webView != null) {
             postToHost(buildJsonObject {
                 put("cmd", "dispose")
                 put("scriptId", scriptId)
             })
         }
+    }
+
+    fun dismissUpdateAlert(scriptId: String) {
+        if (scriptId.isBlank()) return
+        _scriptUpdateAlerts.update { it - scriptId }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -399,6 +533,20 @@ class LxScriptHostService(
                 "http-request" -> {
                     scope.launch {
                         handleHttpRequest(scriptId, root)
+                    }
+                }
+                "update-alert" -> {
+                    if (scriptId.isNotBlank()) {
+                        val logText = root.str("log").trim()
+                        val updateUrl = root.str("updateUrl").trim()
+                        if (logText.isNotEmpty() || updateUrl.isNotEmpty()) {
+                            _scriptUpdateAlerts.update {
+                                it + (scriptId to LxScriptUpdateAlert(
+                                    log = logText.ifEmpty { "检测到新版本可用" },
+                                    updateUrl = updateUrl
+                                ))
+                            }
+                        }
                     }
                 }
             }
@@ -533,6 +681,8 @@ class LxScriptHostService(
             platforms.addAll(listOf("tx", "wy", "kg", "kw", "mg"))
         }
 
+        val verified = _verifiedPlatformsByScript.value[script.id]
+        val finalPlatforms = if (!verified.isNullOrEmpty()) verified else platforms
         val summary = when {
             "master" in qualities -> "最高超清母带 Master / Hi-Res"
             "atmos_plus" in qualities || "atmos" in qualities -> "最高杜比全景声 / Hi-Res"
@@ -541,7 +691,7 @@ class LxScriptHostService(
             "320k" in qualities -> "最高极高 320k"
             else -> "Hi-Res / FLAC / 320k"
         }
-        return platforms to summary
+        return finalPlatforms to summary
     }
 
     /**
@@ -579,6 +729,15 @@ class LxScriptHostService(
 
     private val _scriptProbeStatus = MutableStateFlow<Map<String, LxScriptProbeStatus>>(emptyMap())
     val scriptProbeStatus: StateFlow<Map<String, LxScriptProbeStatus>> = _scriptProbeStatus.asStateFlow()
+
+    private val _scriptUpdateAlerts = MutableStateFlow<Map<String, LxScriptUpdateAlert>>(emptyMap())
+    val scriptUpdateAlerts: StateFlow<Map<String, LxScriptUpdateAlert>> = _scriptUpdateAlerts.asStateFlow()
+
+    private val _verifiedPlatformsByScript = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    val verifiedPlatformsByScript: StateFlow<Map<String, List<String>>> = _verifiedPlatformsByScript.asStateFlow()
+
+    private val _lastFailureReasonByScript = MutableStateFlow<Map<String, String>>(emptyMap())
+    val lastFailureReasonByScript: StateFlow<Map<String, String>> = _lastFailureReasonByScript.asStateFlow()
 
     private val scriptPreferredPlatform = ConcurrentHashMap<String, String>()
 
@@ -647,9 +806,9 @@ class LxScriptHostService(
     }
 
     /**
-     * 真实探测单个落雪脚本可用性与延迟：
-     * 初始化 -> 真实调用一次 musicUrl -> 复用 validateAudioStreamSize 拦截 6s 语音广告/试听；
-     * 若被拦截直接返回 Failed(reason)，绝不误报绿灯。
+     * 全平台并发双曲探活（对标 iOS v1.8.31）：
+     * 对脚本声明的所有平台（kw/kg/mg/tx/wy）并发执行双参考曲目探活并经 validateAudioStreamSize 过滤短语音广告，
+     * 记录 verifiedPlatformsByScript[scriptId] 仅向 UI 暴露实测通过的平台。
      */
     suspend fun probeScriptLatency(script: LxScriptItem): Long = withContext(Dispatchers.IO) {
         val t0 = System.currentTimeMillis()
@@ -658,43 +817,217 @@ class LxScriptHostService(
         } catch (ex: Throwable) {
             val reason = ex.message?.takeIf(String::isNotBlank) ?: "脚本初始化失败"
             _scriptProbeStatus.update { it + (script.id to LxScriptProbeStatus.Failed(reason)) }
+            _verifiedPlatformsByScript.update { it - script.id }
             recordScriptLatency(script.id, -1L)
             return@withContext -1L
         }
-        if (state == null || state.sources == null) {
+        val sources = state?.sources
+        if (state == null || sources == null) {
             val reason = "脚本初始化超时或未声明音源"
             _scriptProbeStatus.update { it + (script.id to LxScriptProbeStatus.Failed(reason)) }
+            _verifiedPlatformsByScript.update { it - script.id }
             recordScriptLatency(script.id, -1L)
             return@withContext -1L
         }
 
-        val testSong = SongItem(
-            id = "186016",
-            name = "晴天",
-            artists = listOf(ArtistItem(name = "周杰伦")),
-            album = AlbumItem(name = "叶惠美"),
-            durationMs = 269_000L,
-            source = "netease",
-            qqSongMid = "0039MnYb0qxYhV",
-            kuwoRid = "228908"
-        )
-        val (url, _) = getMusicUrlForScript(script, testSong, "320k")
-        if (url.isNullOrBlank()) {
-            val reason = "无法解析测试曲目直链（可能接口异常或需要卡密）"
+        val declaredPlatforms = KNOWN_PLATFORMS.filter { key ->
+            val cfg = sources.obj(key)
+            cfg != null && hasArrayValue(cfg, "actions", "musicUrl")
+        }
+        if (declaredPlatforms.isEmpty()) {
+            val reason = "脚本未声明可用 musicUrl 平台"
             _scriptProbeStatus.update { it + (script.id to LxScriptProbeStatus.Failed(reason)) }
+            _verifiedPlatformsByScript.update { it - script.id }
             recordScriptLatency(script.id, -1L)
             return@withContext -1L
         }
-        val rejectReason = validateAudioStreamSize(url, expectedDurationMs = 240_000L)
-        if (rejectReason != null) {
-            _scriptProbeStatus.update { it + (script.id to LxScriptProbeStatus.Failed(rejectReason)) }
+
+        val referenceSongs = listOf(
+            SongItem(
+                id = "186016",
+                name = "晴天",
+                artists = listOf(ArtistItem(name = "周杰伦")),
+                album = AlbumItem(name = "叶惠美"),
+                durationMs = 269_000L,
+                source = "netease",
+                qqSongMid = "0039MnYb0qxYhV",
+                kuwoRid = "228908"
+            ),
+            SongItem(
+                id = "185811",
+                name = "稻香",
+                artists = listOf(ArtistItem(name = "周杰伦")),
+                album = AlbumItem(name = "魔杰座"),
+                durationMs = 223_000L,
+                source = "netease",
+                qqSongMid = "003aAYrm3GE0Ac",
+                kuwoRid = "440613"
+            )
+        )
+
+        data class PlatformProbeOutcome(val platform: String, val passed: Boolean, val reason: String?)
+        val outcomes = coroutineScope {
+            declaredPlatforms.map { plat ->
+                async(Dispatchers.IO) {
+                    val cfg = sources.obj(plat) ?: return@async PlatformProbeOutcome(plat, false, "无配置")
+                    var lastErr: String? = null
+                    for (refSong in referenceSongs) {
+                        val enriched = withTimeoutOrNull(4_500L) { ensurePlatformMeta(refSong, plat) } ?: continue
+                        val qOrder = buildQualityFallbackChain(cfg, enriched, plat, "320k").take(2)
+                        for (q in qOrder) {
+                            val u = withTimeoutOrNull(5_500L) {
+                                invokeMusicUrlOnce(script.id, state, enriched, plat, q)
+                            }
+                            if (u.isNullOrBlank()) {
+                                lastErr = "接口返回空链接（可能需卡密或接口失效）"
+                                continue
+                            }
+                            val reject = validateAudioStreamSize(u, refSong.durationMs)
+                            if (reject == null) {
+                                return@async PlatformProbeOutcome(plat, true, null)
+                            } else {
+                                lastErr = reject
+                            }
+                        }
+                    }
+                    PlatformProbeOutcome(plat, false, lastErr ?: "探活未通过")
+                }
+            }.map { it.await() }
+        }
+
+        val verified = outcomes.filter { it.passed }.map { it.platform }
+        if (verified.isEmpty()) {
+            val reason = outcomes.firstNotNullOfOrNull { it.reason }
+                ?: "全平台探活未通过（可能接口异常或需要卡密）"
+            _verifiedPlatformsByScript.update { it - script.id }
+            _scriptProbeStatus.update { it + (script.id to LxScriptProbeStatus.Failed(reason)) }
+            _lastFailureReasonByScript.update { it + (script.id to reason) }
             recordScriptLatency(script.id, -1L)
             return@withContext -1L
         }
+
         val cost = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+        scriptPreferredPlatform[script.id] = verified.first()
+        _verifiedPlatformsByScript.update { it + (script.id to verified) }
         _scriptProbeStatus.update { it + (script.id to LxScriptProbeStatus.Success(cost)) }
+        _lastFailureReasonByScript.update { it - script.id }
         recordScriptLatency(script.id, cost)
         cost
+    }
+
+    /**
+     * 在线直连更新落雪脚本（对标 iOS v1.8.35）：
+     * 1. 直连目标 URL（UA: lx-music-desktop/2.0.0，FORCE_NETWORK）；
+     * 2. 若主链接源码无变化且 updateAlert.updateUrl 是另一有效 URL，自动再探测一次；
+     * 3. 仅当响应为 HTML 网页时抛出 LxScriptUpdateNeedsBrowserException 供 UI 弹窗跳浏览器；
+     * 4. 合法 JS 原地替换，保留 id / enabled / 卡密 / 首选状态，清 alert 并重建沙盒。
+     */
+    suspend fun updateScriptFromUrl(
+        script: LxScriptItem,
+        overrideUrl: String? = null
+    ): Result<LxScriptUpdateResult> = withContext(Dispatchers.IO) {
+        val alert = _scriptUpdateAlerts.value[script.id]
+        val primaryUrl = overrideUrl?.trim()?.takeIf { isValidHttpUrl(it) }
+            ?: effectiveUpdateURL(script.sourceUrl, script.scriptContent, alert)
+        if (primaryUrl.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("该脚本未绑定在线更新链接，请先绑定链接或选择本地 .js 文件覆盖"))
+        }
+
+        fun fetchScriptText(url: String): String {
+            val req = Request.Builder()
+                .url(url)
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .header("User-Agent", "lx-music-desktop/2.0.0")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                val rawBytes = resp.body?.bytes() ?: ByteArray(0)
+                if (rawBytes.size > 5 * 1024 * 1024) {
+                    throw IllegalStateException("远程脚本超过 5MB 上限")
+                }
+                val text = decodeScriptBytes(rawBytes)
+                if (isHtmlWebPage(text)) {
+                    throw LxScriptUpdateNeedsBrowserException(url)
+                }
+                val trimmed = text.trimStart()
+                if (resp.code >= 400 || trimmed.startsWith("{")) {
+                    val errMsg = JsonHelper.parseObjectOrNull(text)?.let { obj ->
+                        obj.str("message").ifBlank { obj.str("msg") }
+                    }?.takeIf(String::isNotBlank)
+                        ?: "更新请求失败 (HTTP ${resp.code})"
+                    throw IllegalStateException(errMsg)
+                }
+                if (trimmed.isBlank()) {
+                    throw IllegalStateException("远程脚本内容为空")
+                }
+                return text
+            }
+        }
+
+        runCatching {
+            var usedUrl = primaryUrl
+            var fetched = fetchScriptText(primaryUrl)
+            val alertUrl = alert?.updateUrl?.trim().orEmpty()
+            if (fetched.trim() == script.scriptContent.trim() &&
+                isValidHttpUrl(alertUrl) &&
+                !alertUrl.equals(primaryUrl, ignoreCase = true)
+            ) {
+                fetched = fetchScriptText(alertUrl)
+                usedUrl = alertUrl
+            }
+            buildInPlaceUpdatedScript(script, fetched, usedUrl)
+        }
+    }
+
+    /**
+     * 原地覆盖更新本地/粘贴脚本内容，自动保留 id、启用态与卡密。
+     */
+    fun overwriteScriptContent(
+        oldScript: LxScriptItem,
+        rawNewContent: String,
+        newSourceUrl: String? = null
+    ): Result<LxScriptUpdateResult> {
+        val clean = rawNewContent.trim()
+        if (clean.isBlank()) {
+            return Result.failure(IllegalArgumentException("新脚本内容不能为空"))
+        }
+        if (isHtmlWebPage(clean)) {
+            return Result.failure(IllegalArgumentException("文件内容为 HTML 网页而非有效 JS 音源脚本"))
+        }
+        return runCatching {
+            buildInPlaceUpdatedScript(oldScript, rawNewContent, newSourceUrl ?: oldScript.sourceUrl)
+        }
+    }
+
+    private fun buildInPlaceUpdatedScript(
+        oldScript: LxScriptItem,
+        rawNewContent: String,
+        candidateSourceUrl: String
+    ): LxScriptUpdateResult {
+        val (preservedContent, preservedUrl) = preserveApiKeyInUpdatedScript(
+            oldScript = oldScript,
+            newContent = rawNewContent,
+            newSourceUrl = candidateSourceUrl
+        )
+        val parsed = parseLxScriptHeader(preservedContent, oldScript.name)
+        val changed = preservedContent.trim() != oldScript.scriptContent.trim() ||
+            parsed.version != oldScript.version ||
+            preservedUrl != oldScript.sourceUrl
+        val updated = oldScript.copy(
+            name = parsed.name.ifBlank { oldScript.name },
+            version = parsed.version,
+            author = parsed.author,
+            description = parsed.description,
+            sourceUrl = preservedUrl,
+            scriptContent = preservedContent
+        )
+        removeScriptRunner(oldScript.id)
+        return LxScriptUpdateResult(
+            updatedScript = updated,
+            previousVersion = oldScript.version,
+            newVersion = updated.version,
+            contentChanged = changed
+        )
     }
 
     /**
@@ -867,30 +1200,48 @@ class LxScriptHostService(
         urlValidator: (suspend (String) -> Boolean)? = null
     ): LxMatchedUrl? {
         if (script.scriptContent.isBlank()) return null
-        return evaluateSingleScript(script, song, preferQuality, urlValidator)
+        return evaluateSingleScript(
+            script = script,
+            song = song,
+            preferQuality = preferQuality,
+            urlValidator = urlValidator,
+            forceCrossPlatform = true
+        )
     }
 
     private suspend fun evaluateSingleScript(
         script: LxScriptItem,
         song: SongItem,
         preferQuality: String,
-        urlValidator: (suspend (String) -> Boolean)?
+        urlValidator: (suspend (String) -> Boolean)?,
+        forceCrossPlatform: Boolean = false
     ): LxMatchedUrl? {
-        val (url, quality) = getMusicUrlForScript(script, song, preferQuality)
-        if (url.isNullOrBlank()) return null
+        val (url, quality) = getMusicUrlForScript(script, song, preferQuality, forceCrossPlatform)
+        if (url.isNullOrBlank()) {
+            // 单首 404 不把整份已通过探活的脚本标为 Failed，只记录精确失败原因
+            _lastFailureReasonByScript.update {
+                it + (script.id to "《${song.name}》在该脚本内暂无可用版权直链")
+            }
+            return null
+        }
         val sizeReject = validateAudioStreamSize(url, song.durationMs)
         if (sizeReject != null) {
-            _scriptProbeStatus.update { it + (script.id to LxScriptProbeStatus.Failed(sizeReject)) }
+            _lastFailureReasonByScript.update { it + (script.id to sizeReject) }
+            if (sizeReject.contains("广告") || sizeReject.contains("试听")) {
+                _scriptProbeStatus.update { it + (script.id to LxScriptProbeStatus.Failed(sizeReject)) }
+            }
             return null
         }
         if (urlValidator != null && !urlValidator(url)) return null
+        _lastFailureReasonByScript.update { it - script.id }
         return LxMatchedUrl(url = url, quality = quality, scriptName = script.name)
     }
 
     private suspend fun getMusicUrlForScript(
         script: LxScriptItem,
         song: SongItem,
-        preferQuality: String
+        preferQuality: String,
+        forceCrossPlatform: Boolean = false
     ): Pair<String?, String> {
         val state = ensureScriptInitialized(script) ?: return null to ""
         val sources = state.sources ?: return null to ""
@@ -900,12 +1251,14 @@ class LxScriptHostService(
         val wantsLossless = preferQuality.startsWith("flac", ignoreCase = true)
 
         val preferredPlat = scriptPreferredPlatform[script.id]
+        val verifiedPlats = _verifiedPlatformsByScript.value[script.id].orEmpty().toSet()
         data class Candidate(val key: String, val cfg: JsonObject, val score: Int)
         val candidates = mutableListOf<Candidate>()
         for (key in KNOWN_PLATFORMS) {
             val cfg = sources.obj(key) ?: continue
             if (!hasArrayValue(cfg, "actions", "musicUrl")) continue
             var score = 0
+            if (verifiedPlats.isNotEmpty() && key in verifiedPlats) score += 160
             if (preferredPlat != null && key == preferredPlat) score += 120
             if (nativeLxSource != null && key == nativeLxSource) score += 100
             if (hasArrayValue(cfg, "qualitys", "flac24bit")) score += 30
@@ -922,7 +1275,11 @@ class LxScriptHostService(
         }
         if (candidates.isEmpty()) return null to ""
 
-        val topCandidates = candidates.sortedByDescending { it.score }.take(3)
+        val topCandidates = if (forceCrossPlatform) {
+            candidates.sortedByDescending { it.score }
+        } else {
+            candidates.sortedByDescending { it.score }.take(3)
+        }
 
         suspend fun queryOnePlatform(source: String, srcCfg: JsonObject): Pair<String, String>? {
             val enrichedSong = ensurePlatformMeta(song, source) ?: return null

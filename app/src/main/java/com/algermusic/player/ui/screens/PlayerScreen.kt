@@ -202,6 +202,8 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
 
+internal val LocalPausePlayerAnimations = androidx.compose.runtime.compositionLocalOf { false }
+
 @Composable
 fun PlayerScreen(
     playerState: PlayerUiState,
@@ -401,7 +403,10 @@ fun PlayerScreen(
         onBackdropReady(playerContentBackdrop)
     }
 
-    CompositionLocalProvider(LocalLiquidMenuHost provides playerMenuHost) {
+    CompositionLocalProvider(
+        LocalLiquidMenuHost provides playerMenuHost,
+        LocalPausePlayerAnimations provides needPlayerContentBackdrop
+    ) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1684,9 +1689,10 @@ private fun AlgerWavySeekBar(
     onDragEnd: (Long) -> Unit
 ) {
     val progress = (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    val pauseAnims = LocalPausePlayerAnimations.current
     val wavePhase = remember { Animatable(0.7f) }
-    LaunchedEffect(isPlaying, isDragging) {
-        if (!isPlaying || isDragging) return@LaunchedEffect
+    LaunchedEffect(isPlaying, isDragging, pauseAnims) {
+        if (!isPlaying || isDragging || pauseAnims) return@LaunchedEffect
         val twoPi = (2.0 * PI).toFloat()
         var current = wavePhase.value % twoPi
         while (isActive) {
@@ -2550,8 +2556,9 @@ internal fun LiquidSweepLyricText(
         smoothPosMs = progress.positionMs
     }
 
-    LaunchedEffect(isPlaying, playbackRate, lineIndex) {
-        if (!isPlaying) return@LaunchedEffect
+    val pauseAnims = LocalPausePlayerAnimations.current
+    LaunchedEffect(isPlaying, playbackRate, lineIndex, pauseAnims) {
+        if (!isPlaying || pauseAnims) return@LaunchedEffect
         while (isActive) {
             withFrameNanos {
                 val dt = (SystemClock.elapsedRealtime() - baseElapsedMs).coerceIn(0L, 400L)

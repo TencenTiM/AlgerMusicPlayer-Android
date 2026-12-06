@@ -259,6 +259,9 @@ data class LxScriptsUiState(
     val isBusy: Boolean = false,
     val statusMessage: String? = null,
     val testingScriptId: String? = null,
+    val updatingScriptId: String? = null,
+    val isUpdatingAll: Boolean = false,
+    val browserFallbackUpdate: Pair<String, String>? = null,
     val capabilities: Map<String, Pair<List<String>, String>> = emptyMap(),
     val testResults: Map<String, String> = emptyMap()
 )
@@ -2160,6 +2163,151 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _lxScriptsState.update { it.copy(statusMessage = null) }
     }
 
+    fun dismissLxScriptUpdateAlert(scriptId: String) {
+        container.lxScriptHostService.dismissUpdateAlert(scriptId)
+    }
+
+    fun dismissLxBrowserFallback() {
+        _lxScriptsState.update { it.copy(browserFallbackUpdate = null) }
+    }
+
+    private fun formatUpdateToast(res: com.algermusic.player.data.unblock.LxScriptUpdateResult): String {
+        val name = res.updatedScript.name.ifBlank { "未命名音源" }
+        val prev = res.previousVersion.trim()
+        val next = res.newVersion.trim()
+        return when {
+            !res.contentChanged -> if (next.isNotEmpty()) "「$name」已是最新版本（$next）" else "「$name」已是最新版本"
+            prev.isNotEmpty() && next.isNotEmpty() && prev != next -> "「$name」已更新：$prev → $next"
+            else -> "「$name」脚本内容已更新"
+        }
+    }
+
+    private fun persistUpdatedLxScript(updated: LxScriptItem) {
+        container.settingsRepository.updateSettings { s ->
+            s.copy(
+                lxMusicScripts = s.lxMusicScripts.map { if (it.id == updated.id) updated else it }
+            )
+        }
+        refreshLxScriptCapabilities()
+    }
+
+    fun updateLxScriptOnline(script: LxScriptItem, overrideUrl: String? = null) {
+        _lxScriptsState.update { it.copy(updatingScriptId = script.id, statusMessage = null, browserFallbackUpdate = null) }
+        viewModelScope.launch {
+            val res = container.lxScriptHostService.updateScriptFromUrl(script, overrideUrl)
+            _lxScriptsState.update { it.copy(updatingScriptId = null) }
+            res.onSuccess { upd ->
+                persistUpdatedLxScript(upd.updatedScript)
+                _lxScriptsState.update { it.copy(statusMessage = formatUpdateToast(upd)) }
+                if (upd.contentChanged) {
+                    testLxScript(upd.updatedScript)
+                }
+            }.onFailure { ex ->
+                if (ex is com.algermusic.player.data.unblock.LxScriptUpdateNeedsBrowserException) {
+                    _lxScriptsState.update {
+                        it.copy(
+                            browserFallbackUpdate = (script.name.ifBlank { "未命名音源" }) to ex.fallbackWebUrl,
+                            statusMessage = ex.message
+                        )
+                    }
+                } else {
+                    _lxScriptsState.update { it.copy(statusMessage = "更新失败: ${ex.message}") }
+                }
+            }
+        }
+    }
+
+    fun updateAllLxScripts() {
+        val scripts = container.settingsRepository.currentSettings.lxMusicScripts
+        val alerts = container.lxScriptHostService.scriptUpdateAlerts.value
+        val targets = scripts.filter { s ->
+            LxScriptHostService.effectiveUpdateURL(s.sourceUrl, s.scriptContent, alerts[s.id]).isNotBlank()
+        }
+        if (targets.isEmpty()) {
+            _lxScriptsState.update { it.copy(statusMessage = "暂无已绑定更新链接的脚本") }
+            return
+        }
+        _lxScriptsState.update { it.copy(isUpdatingAll = true, statusMessage = "正在检查 ${targets.size} 个音源更新...") }
+        viewModelScope.launch {
+            var updatedCount = 0
+            var latestCount = 0
+            var failCount = 0
+            val updatedItems = mutableListOf<LxScriptItem>()
+            for (s in targets) {
+                val r = container.lxScriptHostService.updateScriptFromUrl(s)
+                r.onSuccess { upd ->
+                    if (upd.contentChanged) {
+                        updatedCount++
+                        persistUpdatedLxScript(upd.updatedScript)
+                        updatedItems.add(upd.updatedScript)
+                    } else {
+                        latestCount++
+                    }
+                }.onFailure {
+                    failCount++
+                }
+            }
+            _lxScriptsState.update {
+                it.copy(
+                    isUpdatingAll = false,
+                    statusMessage = "全部更新完成：已更新 $updatedCount 个，最新 $latestCount 个" +
+                        if (failCount > 0) "，失败/需手动 $failCount 个" else ""
+                )
+            }
+            updatedItems.forEach { testLxScript(it) }
+        }
+    }
+
+    fun overwriteLxScriptFromUri(script: LxScriptItem, uri: Uri) {
+        _lxScriptsState.update { it.copy(updatingScriptId = script.id, statusMessage = null) }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
+                    if (bytes.isEmpty()) throw IllegalStateException("文件为空")
+                    if (bytes.size > 5 * 1024 * 1024) throw IllegalStateException("脚本文件超过 5MB 上限")
+                    LxScriptHostService.decodeScriptBytes(bytes)
+                }.mapCatching { content ->
+                    container.lxScriptHostService.overwriteScriptContent(script, content).getOrThrow()
+                }
+            }
+            _lxScriptsState.update { it.copy(updatingScriptId = null) }
+            res.onSuccess { upd ->
+                persistUpdatedLxScript(upd.updatedScript)
+                _lxScriptsState.update { it.copy(statusMessage = formatUpdateToast(upd)) }
+                testLxScript(upd.updatedScript)
+            }.onFailure { ex ->
+                _lxScriptsState.update { it.copy(statusMessage = "覆盖失败: ${ex.message}") }
+            }
+        }
+    }
+
+    fun overwriteLxScriptFromText(script: LxScriptItem, newContent: String) {
+        val res = container.lxScriptHostService.overwriteScriptContent(script, newContent)
+        res.onSuccess { upd ->
+            persistUpdatedLxScript(upd.updatedScript)
+            _lxScriptsState.update { it.copy(statusMessage = formatUpdateToast(upd)) }
+            testLxScript(upd.updatedScript)
+        }.onFailure { ex ->
+            _lxScriptsState.update { it.copy(statusMessage = "覆盖失败: ${ex.message}") }
+        }
+    }
+
+    fun bindLxScriptUpdateUrl(script: LxScriptItem, rawUrl: String, updateImmediately: Boolean = true) {
+        val cleanUrl = rawUrl.trim()
+        if (!LxScriptHostService.isValidHttpUrl(cleanUrl)) {
+            _lxScriptsState.update { it.copy(statusMessage = "请输入有效的 http/https 更新链接") }
+            return
+        }
+        val updated = script.copy(sourceUrl = cleanUrl)
+        persistUpdatedLxScript(updated)
+        if (updateImmediately) {
+            updateLxScriptOnline(updated, cleanUrl)
+        } else {
+            _lxScriptsState.update { it.copy(statusMessage = "已绑定「${updated.name}」的更新链接") }
+        }
+    }
+
     // ==================== 第三方音源专区 & 自带音源专区 ====================
 
     fun openThirdPartyZone(hubMode: String = "imported") {
@@ -3038,6 +3186,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val lxScriptLatencyMsFlow: StateFlow<Map<String, Long>> = container.lxScriptHostService.scriptLatencyMs
     val lxScriptProbeStatusFlow: StateFlow<Map<String, com.algermusic.player.data.unblock.LxScriptProbeStatus>> =
         container.lxScriptHostService.scriptProbeStatus
+    val lxScriptUpdateAlertsFlow: StateFlow<Map<String, com.algermusic.player.data.unblock.LxScriptUpdateAlert>> =
+        container.lxScriptHostService.scriptUpdateAlerts
 
     private val _isProbingSourceLatencies = MutableStateFlow(false)
     val isProbingSourceLatencies: StateFlow<Boolean> = _isProbingSourceLatencies.asStateFlow()
@@ -3387,6 +3537,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             onResult(res.fold(onSuccess = { "已导入歌单「${it.name}」（${it.songs.size} 首）" }, onFailure = { "导入失败: ${it.message}" }))
+        }
+    }
+
+    fun importOnlinePlaylistFromText(rawText: String, onResult: (String) -> Unit) {
+        viewModelScope.launch {
+            val res = container.playlistLinkImportService.importPlaylistFromText(rawText)
+            res.onSuccess { pl ->
+                val created = container.settingsRepository.createCustomPlaylist(
+                    name = pl.name.ifBlank { "在线导入歌单" },
+                    initialSongs = pl.tracks
+                )
+                onResult("已导入「${created.name}」（${created.songs.size} 首）")
+            }.onFailure { ex ->
+                onResult("链接导入失败: ${ex.message}")
+            }
         }
     }
 

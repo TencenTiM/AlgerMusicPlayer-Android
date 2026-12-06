@@ -242,7 +242,7 @@ data class AppSettings(
     val musicQuality: String = MusicQualityLevel.JYMASTER,
     val preferredMusicSource: String? = null,
     val enableMusicUnblock: Boolean = true,
-    val enabledMusicSources: List<String> = listOf("bilibili", "kuwo", "qishui", "gdmusic", "pyncmd", "kugou", "qq", "migu"),
+    val enabledMusicSources: List<String> = listOf("bilibili", "qishui", "kuwo"),
     val customUnblockApiUrl: String = "",
     val neteaseCookie: String = "",
     val savedUid: Long = 0L,

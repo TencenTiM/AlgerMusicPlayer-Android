@@ -258,6 +258,12 @@ class QqMusicService(
             if (title.isBlank()) title = item.str("name")
             if (title.isBlank() && mid.isBlank()) return null
 
+            // QQ 音乐下架/不可播曲目过滤（action.switch == 0）
+            val actionObj = item.obj("action")
+            if (actionObj != null && actionObj.containsKey("switch") && actionObj.long("switch", -1L) == 0L) {
+                return null
+            }
+
             val artists = item.arr("singer")?.mapNotNull { sg ->
                 val obj = sg.asObjOrNull() ?: return@mapNotNull null
                 val name = obj.str("name").ifBlank { obj.str("title") }

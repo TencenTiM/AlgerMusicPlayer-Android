@@ -598,21 +598,63 @@ class NeteaseApiClient(
             put("n", 100000)
             put("s", 8)
         }.toString()
-        val doc = postWeApi("v6/playlist/detail", payload, "/playlist/detail?id=$playlistId") ?: return null
-        val plElem = doc.obj("playlist") ?: return null
-        var playlist = parsePlaylistElement(plElem)
+        val doc = postWeApi("v6/playlist/detail", payload, "/playlist/detail?id=$playlistId")
+        val plElem = doc?.obj("playlist")
+        if (plElem != null) {
+            var playlist = parsePlaylistElement(plElem)
+            val trackIds = plElem.arr("trackIds")?.mapNotNull { elem ->
+                elem.asObjOrNull()?.long("id")?.takeIf { it > 0L }
+            }.orEmpty()
+            if (trackIds.size > playlist.tracks.size) {
+                val fullSongs = getSongDetails(trackIds.take(500))
+                if (fullSongs.isNotEmpty()) {
+                    playlist = playlist.copy(tracks = fullSongs)
+                }
+            }
+            if (playlist.tracks.isNotEmpty()) return playlist
+        }
 
-        val trackIds = plElem.arr("trackIds")?.mapNotNull { elem ->
-            elem.asObjOrNull()?.long("id")?.takeIf { it > 0L }
-        }.orEmpty()
+        // 公开免登录兜底：优先 api/v3/playlist/detail（实测直返 200 首），再回退 api/v6/playlist/detail
+        return fetchPublicPlaylistDetail(playlistId)
+    }
 
-        if (trackIds.size > playlist.tracks.size) {
-            val fullSongs = getSongDetails(trackIds.take(500))
-            if (fullSongs.isNotEmpty()) {
-                playlist = playlist.copy(tracks = fullSongs)
+    private suspend fun fetchPublicPlaylistDetail(playlistId: Long): PlaylistItem? = withContext(Dispatchers.IO) {
+        val urls = listOf(
+            "https://music.163.com/api/v3/playlist/detail?id=$playlistId&n=1000",
+            "https://music.163.com/api/v6/playlist/detail?id=$playlistId&n=1000"
+        )
+        for (url in urls) {
+            val doc = runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Referer", "https://music.163.com/")
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                    )
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    JsonHelper.parseObjectOrNull(resp.body?.string().orEmpty())
+                }
+            }.getOrNull() ?: continue
+            val plElem = doc.obj("playlist") ?: continue
+            var playlist = parsePlaylistElement(plElem)
+            if (playlist.tracks.isNotEmpty()) {
+                val trackIds = plElem.arr("trackIds")?.mapNotNull { elem ->
+                    elem.asObjOrNull()?.long("id")?.takeIf { it > 0L }
+                }.orEmpty()
+                if (trackIds.size > playlist.tracks.size && playlist.tracks.size < 200) {
+                    val fullSongs = getSongDetails(trackIds.take(500))
+                    if (fullSongs.size > playlist.tracks.size) {
+                        playlist = playlist.copy(tracks = fullSongs)
+                    }
+                }
+                return@withContext playlist
             }
         }
-        return playlist
+        null
     }
 
     suspend fun getSongDetails(songIds: List<Long>): List<SongItem> {

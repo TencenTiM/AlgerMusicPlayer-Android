@@ -205,6 +205,7 @@ fun MainScreen(
     val sourceLatencies by viewModel.sourceLatencyMsFlow.collectAsState()
     val lxScriptLatencies by viewModel.lxScriptLatencyMsFlow.collectAsState()
     val lxScriptProbeStatuses by viewModel.lxScriptProbeStatusFlow.collectAsState()
+    val lxScriptUpdateAlerts by viewModel.lxScriptUpdateAlertsFlow.collectAsState()
     val isProbingLatencies by viewModel.isProbingSourceLatencies.collectAsState()
     val isDarkTheme = LocalIsDarkTheme.current
 
@@ -266,6 +267,16 @@ fun MainScreen(
 
     LaunchedEffect(openPlayerSignal) {
         if (openPlayerSignal > 0 && playerState.currentSong != null) {
+            // 从通知栏/桌面组件唤起全屏播放页时，主动收起可能遮挡播放页的次级弹窗与抽屉
+            showQueueSheet = false
+            showEqSheet = false
+            showVocalStemSheet = false
+            showSleepTimerSheet = false
+            showSourceQualitySheet = false
+            showLoginDialog = false
+            if (drawerState.isOpen) {
+                uiScope.launch { drawerState.close() }
+            }
             playerExpanded = true
         }
     }
@@ -710,6 +721,12 @@ fun MainScreen(
                                         },
                                         onImportM3u8Uri = { uri ->
                                             viewModel.importM3u8FromUri(uri) { msg ->
+                                                uiScope.launch { snackbarHostState.showSnackbar(msg) }
+                                            }
+                                        },
+                                        onImportOnlinePlaylistLink = { rawText ->
+                                            uiScope.launch { snackbarHostState.showSnackbar("正在解析歌单链接...") }
+                                            viewModel.importOnlinePlaylistFromText(rawText) { msg ->
                                                 uiScope.launch { snackbarHostState.showSnackbar(msg) }
                                             }
                                         },
@@ -1293,6 +1310,7 @@ fun MainScreen(
                             state = lxScriptsState,
                             scriptLatencies = lxScriptLatencies,
                             probeStatuses = lxScriptProbeStatuses,
+                            updateAlerts = lxScriptUpdateAlerts,
                             onBack = { popSubPage() },
                             onImportUri = { viewModel.importLxScriptFromUri(it) },
                             onImportUrl = { url, key -> viewModel.importLxScriptFromUrl(url, key) },
@@ -1301,7 +1319,14 @@ fun MainScreen(
                             onSetPrimary = { viewModel.setPrimaryLxScript(it) },
                             onDelete = { viewModel.deleteLxScript(it) },
                             onTestScript = { viewModel.testLxScript(it) },
-                            onSaveApiKey = { script, key -> viewModel.saveLxScriptApiKey(script, key) }
+                            onSaveApiKey = { script, key -> viewModel.saveLxScriptApiKey(script, key) },
+                            onUpdateScript = { viewModel.updateLxScriptOnline(it) },
+                            onUpdateAllScripts = { viewModel.updateAllLxScripts() },
+                            onOverwriteUri = { script, uri -> viewModel.overwriteLxScriptFromUri(script, uri) },
+                            onOverwriteText = { script, text -> viewModel.overwriteLxScriptFromText(script, text) },
+                            onBindUpdateUrl = { script, url -> viewModel.bindLxScriptUpdateUrl(script, url) },
+                            onDismissUpdateAlert = { viewModel.dismissLxScriptUpdateAlert(it) },
+                            onDismissBrowserFallback = { viewModel.dismissLxBrowserFallback() }
                         )
 
                         is SubPage.ThirdPartyZone -> ThirdPartyZoneScreen(
