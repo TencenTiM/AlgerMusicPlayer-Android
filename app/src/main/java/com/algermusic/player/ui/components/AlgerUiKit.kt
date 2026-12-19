@@ -295,20 +295,41 @@ fun AlgerSearchInputPill(
                 textStyle = MaterialTheme.typography.bodyMedium.copy(color = textColor),
                 cursorBrush = SolidColor(EmeraldAccent),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { onSearch() }),
+                keyboardActions = KeyboardActions(
+                    onSearch = { onSearch() },
+                    onDone = { onSearch() },
+                    onGo = { onSearch() },
+                    onSend = { onSearch() }
+                ),
                 modifier = Modifier.fillMaxWidth()
             )
         }
         if (query.isNotEmpty()) {
             IconButton(
                 onClick = onClear,
-                modifier = Modifier.size(34.dp)
+                modifier = Modifier.size(32.dp)
             ) {
                 Icon(
                     imageVector = Icons.Filled.Clear,
                     contentDescription = "清空",
                     tint = hintColor,
-                    modifier = Modifier.size(17.dp)
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(EmeraldAccent.copy(alpha = 0.16f))
+                    .clickable(onClick = onSearch)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "搜索",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = EmeraldAccent,
+                    maxLines = 1
                 )
             }
         }

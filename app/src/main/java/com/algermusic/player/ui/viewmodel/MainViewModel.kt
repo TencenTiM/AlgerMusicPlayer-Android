@@ -106,6 +106,8 @@ data class SearchUiState(
     val hotKeywords: List<String> = emptyList(),
     val suggestions: List<String> = emptyList(),
     val isSearching: Boolean = false,
+    val hasSearched: Boolean = false,
+    val lastSearchedQuery: String = "",
     val songs: List<SongItem> = emptyList(),
     val playlists: List<PlaylistItem> = emptyList(),
     val albums: List<AlbumItem> = emptyList(),
@@ -689,34 +691,84 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _search.update { it.copy(query = query) }
         suggestionJob?.cancel()
         if (query.isBlank()) {
-            _search.update { it.copy(suggestions = emptyList()) }
+            searchJob?.cancel()
+            _search.update {
+                it.copy(
+                    suggestions = emptyList(),
+                    isSearching = false,
+                    hasSearched = false,
+                    lastSearchedQuery = "",
+                    songs = emptyList(),
+                    playlists = emptyList(),
+                    albums = emptyList(),
+                    artists = emptyList(),
+                    mvs = emptyList()
+                )
+            }
             return
         }
         suggestionJob = viewModelScope.launch {
             delay(280L)
             val sugg = container.unblockService.getSearchSuggestions(query)
-            _search.update { it.copy(suggestions = sugg.take(8)) }
+            if (!_search.value.isSearching && _search.value.query == query) {
+                _search.update { it.copy(suggestions = sugg.take(8)) }
+            }
         }
     }
+
+    private var searchJob: Job? = null
 
     fun executeSearch(keyword: String = _search.value.query) {
         val kw = keyword.trim()
         if (kw.isBlank()) return
-        _search.update { it.copy(query = kw, suggestions = emptyList(), isSearching = true) }
-        viewModelScope.launch {
+        suggestionJob?.cancel()
+        searchJob?.cancel()
+        _search.update {
+            it.copy(
+                query = kw,
+                suggestions = emptyList(),
+                isSearching = true,
+                hasSearched = true,
+                lastSearchedQuery = kw
+            )
+        }
+        searchJob = viewModelScope.launch {
             val songsDef = async { container.apiClient.searchSongs(kw, 50) }
             val playlistsDef = async { container.apiClient.searchPlaylists(kw, 24) }
             val albumsDef = async { container.apiClient.searchAlbums(kw, 24) }
             val artistsDef = async { container.apiClient.searchArtists(kw, 24) }
             val mvsDef = async { container.apiClient.searchMvs(kw, 24) }
+
+            var songs = songsDef.await()
+            val playlists = playlistsDef.await()
+            val albums = albumsDef.await()
+            val artists = artistsDef.await()
+            val mvs = mvsDef.await()
+
+            // 若极端网络环境下网易云主搜索全通道受阻导致单曲为空，自动回退酷我 / QQ 公开搜索兜底
+            if (songs.isEmpty()) {
+                val kwFallback = runCatching {
+                    container.thirdPartyMusicService.searchSongs("kw", kw, page = 1, pageSize = 30)
+                }.getOrDefault(emptyList())
+                val qqFallback = if (kwFallback.isEmpty()) {
+                    runCatching {
+                        container.thirdPartyMusicService.searchSongs("tx", kw, page = 1, pageSize = 30)
+                    }.getOrDefault(emptyList())
+                } else emptyList()
+                songs = kwFallback.ifEmpty { qqFallback }
+            }
+
             _search.update {
                 it.copy(
                     isSearching = false,
-                    songs = songsDef.await(),
-                    playlists = playlistsDef.await(),
-                    albums = albumsDef.await(),
-                    artists = artistsDef.await(),
-                    mvs = mvsDef.await()
+                    hasSearched = true,
+                    lastSearchedQuery = kw,
+                    suggestions = emptyList(),
+                    songs = songs,
+                    playlists = playlists,
+                    albums = albums,
+                    artists = artists,
+                    mvs = mvs
                 )
             }
         }

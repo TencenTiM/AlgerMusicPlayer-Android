@@ -703,20 +703,107 @@ class NeteaseApiClient(
 
     // ==================== 搜索 ====================
 
-    private suspend fun search(keyword: String, type: Int, limit: Int, offset: Int): JsonObject? {
-        val payload = buildJsonObject {
-            put("s", keyword)
-            put("type", type)
-            put("limit", limit)
-            put("offset", offset)
-            put("total", true)
-        }.toString()
-        return postWeApi(
-            "cloudsearch/get/web",
-            payload,
-            "/cloudsearch?keywords=${urlEncode(keyword)}&type=$type&limit=$limit&offset=$offset"
-        )
+    private fun postPlainForm(url: String, formBody: FormBody): JsonObject? {
+        return runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header("Referer", "https://music.163.com/")
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                )
+                .header("Cookie", "os=pc; appver=3.1.17.204416")
+                .post(formBody)
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                JsonHelper.parseObjectOrNull(resp.body?.string())
+            }
+        }.getOrNull()
     }
+
+    private fun isValidSearchDoc(doc: JsonObject?): Boolean {
+        if (doc == null) return false
+        if (doc.int("code", -1) != 200) return false
+        return doc.obj("result") != null
+    }
+
+    private suspend fun search(keyword: String, type: Int, limit: Int, offset: Int): JsonObject? =
+        withContext(Dispatchers.IO) {
+            val payload = buildJsonObject {
+                put("s", keyword)
+                put("type", type)
+                put("limit", limit)
+                put("offset", offset)
+                put("total", true)
+            }.toString()
+
+            // 1. 若已登录或配置了自定义后端，优先尝试 WeAPI；未登录设备因网易云风控 weapi/cloudsearch/get/web 现常返回 code:50000005，直接走免登录 PC 通道
+            val settings = settingsRepo.currentSettings
+            if (hasLoggedInCookie() || settings.useCustomApiServer) {
+                val weapiDoc = postWeApi(
+                    "cloudsearch/get/web",
+                    payload,
+                    "/cloudsearch?keywords=${urlEncode(keyword)}&type=$type&limit=$limit&offset=$offset"
+                )
+                if (isValidSearchDoc(weapiDoc)) return@withContext weapiDoc
+            }
+
+            // 2. 免登录主通道：music.163.com/api/cloudsearch/pc（支持全部 5 种类型，实测无 Cookie 稳定返回 code=200）
+            val pcForm = FormBody.Builder()
+                .add("s", keyword)
+                .add("type", type.toString())
+                .add("limit", limit.toString())
+                .add("offset", offset.toString())
+                .add("total", "true")
+                .build()
+            val pcDoc = postPlainForm("https://music.163.com/api/cloudsearch/pc", pcForm)
+            if (isValidSearchDoc(pcDoc)) return@withContext pcDoc
+
+            // 3. 备用边缘节点：interface.music.163.com/api/cloudsearch/pc
+            val ifaceDoc = postPlainForm("https://interface.music.163.com/api/cloudsearch/pc", pcForm)
+            if (isValidSearchDoc(ifaceDoc)) return@withContext ifaceDoc
+
+            // 4. 经典 Web GET 兜底：/api/search/get/web
+            val getDoc = runCatching {
+                val url = "https://music.163.com/api/search/get/web?s=${urlEncode(keyword)}&type=$type&limit=$limit&offset=$offset"
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Referer", "https://music.163.com/")
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                    )
+                    .header("Cookie", "os=pc; appver=3.1.17.204416")
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    JsonHelper.parseObjectOrNull(resp.body?.string())
+                }
+            }.getOrNull()
+            if (isValidSearchDoc(getDoc)) return@withContext getDoc
+
+            // 5. EAPI 加密通道兜底
+            val eapiDoc = postEApi(
+                "/api/cloudsearch/pc",
+                mutableMapOf(
+                    "s" to keyword,
+                    "type" to type,
+                    "limit" to limit,
+                    "offset" to offset,
+                    "total" to true
+                )
+            )
+            if (isValidSearchDoc(eapiDoc)) return@withContext eapiDoc
+
+            // 6. 最后兜底尝试 WeAPI
+            postWeApi(
+                "cloudsearch/get/web",
+                payload,
+                "/cloudsearch?keywords=${urlEncode(keyword)}&type=$type&limit=$limit&offset=$offset"
+            )?.takeIf(::isValidSearchDoc)
+        }
 
     suspend fun searchSongs(keyword: String, limit: Int = 40, offset: Int = 0): List<SongItem> {
         val doc = search(keyword, 1, limit, offset) ?: return emptyList()
@@ -833,8 +920,17 @@ class NeteaseApiClient(
     }
 
     suspend fun getHotSearchKeywords(): List<String> {
-        val doc = postWeApi("search/hot/detail", "{}", "/search/hot/detail") ?: return emptyList()
-        val arr = doc.arr("data") ?: return emptyList()
+        // 网易云 weapi/search/hot/detail 现已返回 404，优先使用仍存活的 weapi/search/hot (type=1111)
+        val hotDoc = postWeApi("search/hot", """{"type":1111}""", "/search/hot")
+        val hots = hotDoc?.obj("result")?.arr("hots")
+        if (hots != null && hots.isNotEmpty()) {
+            val words = hots.mapNotNull { elem ->
+                elem.asObjOrNull()?.str("first")?.takeIf { it.isNotBlank() }
+            }
+            if (words.isNotEmpty()) return words
+        }
+        val detailDoc = postWeApi("search/hot/detail", "{}", "/search/hot/detail") ?: return emptyList()
+        val arr = detailDoc.arr("data") ?: return emptyList()
         return arr.mapNotNull { elem ->
             elem.asObjOrNull()?.str("searchWord")?.takeIf { it.isNotBlank() }
         }

@@ -173,7 +173,20 @@ fun SearchScreen(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 172.dp + navBottomPadding),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                if (state.hotKeywords.isNotEmpty()) {
+                if (state.hasSearched && state.lastSearchedQuery.isNotBlank()) {
+                    item {
+                        AlgerEmptyState(
+                            icon = Icons.Filled.Search,
+                            title = "未找到「${state.lastSearchedQuery}」相关结果",
+                            subtitle = "请检查网络连接或更换关键词后重试",
+                            actionLabel = "重新搜索",
+                            onAction = {
+                                keyboard?.hide()
+                                onSearch(state.lastSearchedQuery)
+                            }
+                        )
+                    }
+                } else if (state.hotKeywords.isNotEmpty()) {
                     item {
                         AlgerSectionHeader(title = "热门搜索", subtitle = "实时音乐热词")
                         Spacer(modifier = Modifier.height(10.dp))
