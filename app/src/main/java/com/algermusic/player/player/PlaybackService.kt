@@ -279,6 +279,7 @@ class PlaybackService : MediaLibraryService() {
         val settingsRepo = container.settingsRepository
         container.lyricWidgetUpdater.pushCurrentSnapshotNow()
         container.desktopWidgetUpdater.pushCurrentSnapshotNow()
+        container.usbDacBitPerfectManager.startMonitoring()
 
         val headerInterceptor = Interceptor { chain ->
             val orig = chain.request()
@@ -509,15 +510,7 @@ class PlaybackService : MediaLibraryService() {
                         onNotificationChangedCallback
                     )
                     val lyric = forwardingPlayer.currentLyricOverride()?.title
-                    if (lyric != null) {
-                        mn.notification.tickerText = lyric
-                        mn.notification.flags = mn.notification.flags or 0x01000000 or 0x02000000
-                        mn.notification.extras.putBoolean("ticker_icon_switch", false)
-                        mn.notification.extras.putInt("ticker_icon", 0)
-                    } else {
-                        mn.notification.tickerText = null
-                        mn.notification.flags = mn.notification.flags and (0x01000000 or 0x02000000).inv()
-                    }
+                    OemLiveIslandLyricBridge.applyNotificationLyric(mn.notification, lyric)
                     return mn
                 }
 
@@ -842,6 +835,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        runCatching { (application as AlgerMusicApp).container.usbDacBitPerfectManager.stopMonitoring() }
         audioDeviceCallback?.let { cb ->
             runCatching {
                 (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.unregisterAudioDeviceCallback(cb)

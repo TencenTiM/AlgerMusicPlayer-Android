@@ -202,6 +202,9 @@ fun MainScreen(
     val remoteControlState by viewModel.remoteControl.collectAsState()
     val nasState by viewModel.nas.collectAsState()
     val appUpdateState by viewModel.appUpdate.collectAsState()
+    val webDavSyncState by viewModel.webDavSyncUiState.collectAsState()
+    val usbDacStatus by viewModel.usbDacStatusFlow.collectAsState()
+    val dlnaCastState by viewModel.dlnaCastStateFlow.collectAsState()
     val sourceLatencies by viewModel.sourceLatencyMsFlow.collectAsState()
     val lxScriptLatencies by viewModel.lxScriptLatencyMsFlow.collectAsState()
     val lxScriptProbeStatuses by viewModel.lxScriptProbeStatusFlow.collectAsState()
@@ -1062,6 +1065,39 @@ fun MainScreen(
                                 viewModel.clearLyricCache { msg -> uiScope.launch { snackbarHostState.showSnackbar(msg) } }
                             },
                             hasWebDavBackupServer = viewModel.hasWebDavBackupServer(),
+                            webDavSyncState = webDavSyncState,
+                            nasWebDavFallback = viewModel.findNasWebDavFallbackServer(),
+                            onSaveWebDavSyncConfig = { viewModel.saveWebDavSyncConfig(it) },
+                            onTestWebDavWriteAccess = { viewModel.testWebDavSyncWriteAccess(it) },
+                            onSyncWebDavIncremental = { cfg ->
+                                viewModel.syncWebDavIncrementalNow(cfg) { msg ->
+                                    uiScope.launch { snackbarHostState.showSnackbar(msg) }
+                                }
+                            },
+                            onBrowseWebDavDirs = { cfg, path -> viewModel.browseWebDavDirectories(cfg, path) },
+                            onCreateWebDavDir = { cfg, parent, name -> viewModel.createWebDavDirectory(cfg, parent, name) },
+                            onEnableSuperLyricChange = { viewModel.setEnableSuperLyricBridge(it) },
+                            onEnableLyricCreditFilterChange = { viewModel.setEnableLyricCreditFilter(it) },
+                            usbDacStatus = usbDacStatus,
+                            onEnableUsbDacBitPerfectChange = { viewModel.setEnableUsbDacBitPerfect(it) },
+                            dlnaCastState = dlnaCastState,
+                            currentSongName = playerState.currentSong?.name,
+                            onScanDlnaDevices = { viewModel.scanDlnaDevices() },
+                            onCastToDlnaDevice = { dev ->
+                                viewModel.castCurrentSongToDlna(dev) { msg ->
+                                    uiScope.launch { snackbarHostState.showSnackbar(msg) }
+                                }
+                            },
+                            onToggleDlnaPlayPause = { viewModel.toggleDlnaRemotePlayPause() },
+                            onStopDlnaCast = { viewModel.stopDlnaCasting() },
+                            onDlnaVolumeChange = { viewModel.setDlnaRemoteVolume(it) },
+                            onBuildFlightDiagnosticReport = { viewModel.buildFlightDiagnosticReport() },
+                            onExportFlightLogUri = { uri ->
+                                viewModel.exportFlightLogToUri(uri) { msg ->
+                                    uiScope.launch { snackbarHostState.showSnackbar(msg) }
+                                }
+                            },
+                            onShowToast = { msg -> uiScope.launch { snackbarHostState.showSnackbar(msg) } },
                             onExportBackupUri = { uri ->
                                 viewModel.exportBackupToUri(uri) { msg -> uiScope.launch { snackbarHostState.showSnackbar(msg) } }
                             },

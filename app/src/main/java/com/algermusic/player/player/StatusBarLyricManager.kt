@@ -27,7 +27,8 @@ import kotlinx.coroutines.launch
 @Immutable
 data class SystemLyricOverride(
     val title: String,
-    val hideSubtitleForAod: Boolean
+    val hideSubtitleForAod: Boolean,
+    val lineDurationMs: Int = 4000
 )
 
 /**
@@ -105,6 +106,10 @@ class StatusBarLyricManager(
             )
         }
         observePlaybackAndSettings()
+        PlaybackFlightRecorder.record(
+            "LYRIC",
+            "状态栏/灵动岛歌词初始化完成 ROM=${DeviceRomDetector.current.label} 通道=${DeviceRomDetector.current.family.islandChannelLabel}"
+        )
     }
 
     private fun checkIsAodOrScreenOff(): Boolean {
@@ -133,7 +138,7 @@ class StatusBarLyricManager(
                     ui.currentSong != null
 
                 if (shouldShow) {
-                    val line = resolveCurrentLyricLine(
+                    val (line, durationMs) = resolveCurrentLyricLineWithDuration(
                         song = ui.currentSong,
                         parsedLyric = ui.parsedLyric,
                         activeLineIndex = prog.activeLineIndex
@@ -141,19 +146,20 @@ class StatusBarLyricManager(
                     if (line.isNotBlank()) {
                         SystemLyricOverride(
                             title = line,
-                            hideSubtitleForAod = isAodOrOff
-                        )
+                            hideSubtitleForAod = isAodOrOff,
+                            lineDurationMs = durationMs
+                        ) to settings.enableSuperLyricBridge
                     } else {
-                        null
+                        null to settings.enableSuperLyricBridge
                     }
                 } else {
-                    null
+                    null to settings.enableSuperLyricBridge
                 }
-            }.collect { overrideSpec ->
+            }.collect { (overrideSpec, superLyricEnabled) ->
                 if (overrideSpec != null) {
-                    updateSystemNativeLyric(overrideSpec)
+                    updateSystemNativeLyric(overrideSpec, superLyricEnabled)
                 } else {
-                    clearSystemNativeLyric()
+                    clearSystemNativeLyric(superLyricEnabled)
                 }
             }
         }
@@ -163,7 +169,13 @@ class StatusBarLyricManager(
         song: SongItem?,
         parsedLyric: ParsedLyric,
         activeLineIndex: Int
-    ): String {
+    ): String = resolveCurrentLyricLineWithDuration(song, parsedLyric, activeLineIndex).first
+
+    internal fun resolveCurrentLyricLineWithDuration(
+        song: SongItem?,
+        parsedLyric: ParsedLyric,
+        activeLineIndex: Int
+    ): Pair<String, Int> {
         val lines = parsedLyric.lines
         if (lines.isNotEmpty()) {
             val idx = when {
@@ -172,52 +184,53 @@ class StatusBarLyricManager(
                 else -> lines.lastIndex
             }
             val lineText = lines[idx].text.trim()
-            if (lineText.isNotBlank()) return lineText
+            if (lineText.isNotBlank()) {
+                val nextStart = lines.getOrNull(idx + 1)?.startTimeMs
+                val dur = if (nextStart != null && nextStart > lines[idx].startTimeMs) {
+                    (nextStart - lines[idx].startTimeMs).toInt().coerceIn(800, 20_000)
+                } else 4_000
+                return lineText to dur
+            }
         }
         if (song != null) {
             val artist = song.artistText.trim()
-            return if (artist.isNotBlank() && artist != "未知歌手") {
+            val label = if (artist.isNotBlank() && artist != "未知歌手") {
                 "${song.name} - $artist"
             } else {
                 song.name
             }
+            return label to 4_000
         }
-        return ""
+        return "" to 4_000
     }
 
-    private fun updateSystemNativeLyric(spec: SystemLyricOverride) {
+    private fun updateSystemNativeLyric(spec: SystemLyricOverride, enableSuperLyric: Boolean) {
         if (_systemLyricOverrideFlow.value != spec) {
             _systemLyricOverrideFlow.value = spec
         }
         if (spec.title != lastBroadcastedText || !isBroadcastActive) {
             lastBroadcastedText = spec.title
             isBroadcastActive = true
-            runCatching {
-                val intent = Intent("Lyric_Data").apply {
-                    putExtra("Lyric_Type", "update")
-                    putExtra("Lyric_Data", spec.title)
-                    putExtra("Lyric_PackName", appContext.packageName)
-                    putExtra("Lyric_UseSystemMusicActive", true)
-                }
-                appContext.sendBroadcast(intent)
-            }
+            OemLiveIslandLyricBridge.broadcastLyricUpdate(
+                context = appContext,
+                lyricText = spec.title,
+                delayMs = spec.lineDurationMs,
+                enableSuperLyric = enableSuperLyric
+            )
         }
     }
 
-    private fun clearSystemNativeLyric() {
+    private fun clearSystemNativeLyric(enableSuperLyric: Boolean) {
         if (_systemLyricOverrideFlow.value != null) {
             _systemLyricOverrideFlow.value = null
         }
         if (isBroadcastActive || lastBroadcastedText != null) {
             isBroadcastActive = false
             lastBroadcastedText = null
-            runCatching {
-                val stopIntent = Intent("Lyric_Data").apply {
-                    putExtra("Lyric_Type", "stop")
-                    putExtra("Lyric_PackName", appContext.packageName)
-                }
-                appContext.sendBroadcast(stopIntent)
-            }
+            OemLiveIslandLyricBridge.broadcastLyricStop(
+                context = appContext,
+                enableSuperLyric = enableSuperLyric
+            )
         }
     }
 }

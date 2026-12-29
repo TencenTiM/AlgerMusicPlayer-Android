@@ -37,18 +37,21 @@ class TenBandEqualizerAudioProcessor : BaseAudioProcessor() {
         val rightGain: Float = 1.0f,
         val stemEnabled: Boolean = false,
         val vocalGain: Float = 1.0f,
-        val accompanimentGain: Float = 1.0f
+        val accompanimentGain: Float = 1.0f,
+        val bitPerfectBypass: Boolean = false
     ) {
         val stemActive: Boolean
             get() = stemEnabled && (abs(vocalGain - 1.0f) > 0.02f || abs(accompanimentGain - 1.0f) > 0.02f)
 
         val hasAnyEffect: Boolean
-            get() = enabled ||
-                stemActive ||
-                abs(replayGainLinear - 1.0f) > 0.001f ||
-                monoAudio ||
-                abs(leftGain - 1.0f) > 0.001f ||
-                abs(rightGain - 1.0f) > 0.001f
+            get() = !bitPerfectBypass && (
+                enabled ||
+                    stemActive ||
+                    abs(replayGainLinear - 1.0f) > 0.001f ||
+                    monoAudio ||
+                    abs(leftGain - 1.0f) > 0.001f ||
+                    abs(rightGain - 1.0f) > 0.001f
+                )
     }
 
     private class BiQuadFilter {
@@ -226,6 +229,15 @@ class TenBandEqualizerAudioProcessor : BaseAudioProcessor() {
             vocalGain = config.vocalGain.coerceIn(0f, 1.5f),
             accompanimentGain = config.accompanimentGain.coerceIn(0f, 1.5f)
         )
+    }
+
+    /**
+     * Android 14+ USB DAC 位精确直通激活时热旁路全部软件 DSP，保证无损 PCM 原样输出。
+     */
+    fun setBitPerfectBypass(bypass: Boolean) {
+        val prev = snapshot
+        if (prev.bitPerfectBypass == bypass) return
+        snapshot = prev.copy(bitPerfectBypass = bypass)
     }
 
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {

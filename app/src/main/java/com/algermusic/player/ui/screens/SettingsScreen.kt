@@ -55,9 +55,15 @@ import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Autorenew
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.BluetoothAudio
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.FilterAlt
+import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
@@ -233,6 +239,27 @@ fun SettingsScreen(
     onClearCoverCache: () -> Unit = {},
     onClearLyricCache: () -> Unit = {},
     hasWebDavBackupServer: Boolean = false,
+    webDavSyncState: com.algermusic.player.data.local.WebDavSyncUiState = com.algermusic.player.data.local.WebDavSyncUiState(),
+    nasWebDavFallback: com.algermusic.player.model.NasServerConfig? = null,
+    onSaveWebDavSyncConfig: (com.algermusic.player.data.local.WebDavSyncConfig) -> Unit = {},
+    onTestWebDavWriteAccess: (com.algermusic.player.data.local.WebDavSyncConfig) -> Unit = {},
+    onSyncWebDavIncremental: (com.algermusic.player.data.local.WebDavSyncConfig) -> Unit = {},
+    onBrowseWebDavDirs: (com.algermusic.player.data.local.WebDavSyncConfig, String) -> Unit = { _, _ -> },
+    onCreateWebDavDir: (com.algermusic.player.data.local.WebDavSyncConfig, String, String) -> Unit = { _, _, _ -> },
+    onEnableSuperLyricChange: (Boolean) -> Unit = {},
+    onEnableLyricCreditFilterChange: (Boolean) -> Unit = {},
+    usbDacStatus: com.algermusic.player.player.UsbDacStatus = com.algermusic.player.player.UsbDacStatus(),
+    onEnableUsbDacBitPerfectChange: (Boolean) -> Unit = {},
+    dlnaCastState: com.algermusic.player.player.DlnaCastUiState = com.algermusic.player.player.DlnaCastUiState(),
+    currentSongName: String? = null,
+    onScanDlnaDevices: () -> Unit = {},
+    onCastToDlnaDevice: (com.algermusic.player.player.DlnaRendererDevice) -> Unit = {},
+    onToggleDlnaPlayPause: () -> Unit = {},
+    onStopDlnaCast: () -> Unit = {},
+    onDlnaVolumeChange: (Int) -> Unit = {},
+    onBuildFlightDiagnosticReport: () -> String = { "" },
+    onExportFlightLogUri: (Uri) -> Unit = {},
+    onShowToast: (String) -> Unit = {},
     onExportBackupUri: (Uri) -> Unit = {},
     onImportBackupUri: (Uri) -> Unit = {},
     onUploadWebDavBackup: () -> Unit = {},
@@ -259,6 +286,9 @@ fun SettingsScreen(
     var activeMenu by remember { mutableStateOf<ActiveIosPopoverMenu?>(null) }
     var menuSelectedKeyOverride by remember { mutableStateOf<String?>(null) }
     var showUpdateSheet by remember { mutableStateOf(false) }
+    var showWebDavSyncSheet by remember { mutableStateOf(false) }
+    var showDlnaCastSheet by remember { mutableStateOf(false) }
+    val romInfo = remember { com.algermusic.player.player.DeviceRomDetector.current }
     val menuScale = remember { Animatable(0.38f) }
     val menuAlpha = remember { Animatable(0f) }
 
@@ -273,6 +303,10 @@ fun SettingsScreen(
     val backupImportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri -> if (uri != null) onImportBackupUri(uri) }
+
+    val flightLogExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri -> if (uri != null) onExportFlightLogUri(uri) }
 
     LaunchedEffect(Unit) {
         onRefreshCacheStats()
@@ -571,15 +605,23 @@ fun SettingsScreen(
                             checked = settings.showRomaji,
                             onCheckedChange = onShowRomajiChange
                         )
+                        IosGroupDivider(isDark = isDark)
+                        IosLiquidSwitchRow(
+                            icon = Icons.Filled.FilterAlt,
+                            iconBg = EmeraldAccent,
+                            title = "歌词净化（过滤制作/广告行）",
+                            checked = settings.enableLyricCreditFilter,
+                            onCheckedChange = onEnableLyricCreditFilterChange
+                        )
                     }
                 }
 
-                // 1.5 状态栏与息屏歌词（纯系统原生样式 + 透明居中歌词小组件）
+                // 1.5 状态栏与息屏歌词（全厂商灵动岛 / SuperLyric + 透明居中歌词小组件）
                 item(key = "sec_statusbar_lyric") {
                     IosSettingsGroup(
                         headerIcon = Icons.Outlined.Lyrics,
-                        headerTitle = "状态栏与息屏歌词",
-                        footerText = "直接通过系统原生状态栏实况胶囊、One UI 息屏 Now Bar 及透明歌词小组件实时滚动刷新歌词。",
+                        headerTitle = "全厂商灵动岛与状态栏歌词",
+                        footerText = "已自动识别当前系统：${romInfo.label}（${romInfo.family.islandChannelLabel}）。支持 HyperOS 超级岛、ColorOS 流体云、OriginOS 原子岛、One UI Now Bar / AOD 与 SuperLyric 开放协议。",
                         cardBg = cardBg,
                         isDark = isDark
                     ) {
@@ -587,9 +629,18 @@ fun SettingsScreen(
                             icon = Icons.Filled.Lyrics,
                             iconBg = IosBlue,
                             iconCircle = true,
-                            title = "状态栏显示歌词",
+                            title = "状态栏 / 灵动岛实时歌词",
                             checked = settings.enableStatusBarLyric,
                             onCheckedChange = onEnableStatusBarLyricChange
+                        )
+                        IosGroupDivider(isDark = isDark)
+                        IosLiquidSwitchRow(
+                            icon = Icons.Filled.AutoAwesome,
+                            iconBg = EmeraldAccent,
+                            iconCircle = true,
+                            title = "SuperLyric / 第三方状态栏协议",
+                            checked = settings.enableSuperLyricBridge,
+                            onCheckedChange = onEnableSuperLyricChange
                         )
                         IosGroupDivider(isDark = isDark)
                         IosLiquidSwitchRow(
@@ -754,6 +805,35 @@ fun SettingsScreen(
                                     settings.customUnblockApiUrl
                                 ) { newVal -> onCustomUnblockUrlSave(newVal) }
                             }
+                        )
+                        IosGroupDivider(isDark = isDark)
+                        IosLiquidSwitchRow(
+                            icon = Icons.Filled.Usb,
+                            iconBg = IosIndigo,
+                            title = "USB DAC 位精确直通 (Android 14+)",
+                            checked = settings.enableUsbDacBitPerfect,
+                            onCheckedChange = onEnableUsbDacBitPerfectChange
+                        )
+                        IosGroupDivider(isDark = isDark)
+                        IosDetailNavRow(
+                            icon = Icons.Filled.GraphicEq,
+                            iconBg = if (usbDacStatus.bitPerfectActive) EmeraldAccent else IosTeal,
+                            title = "USB DAC 实时信号状态",
+                            valueText = usbDacStatus.signalBadge,
+                            showChevron = false,
+                            onClick = { onShowToast(usbDacStatus.detailMessage) }
+                        )
+                        IosGroupDivider(isDark = isDark)
+                        IosDetailNavRow(
+                            icon = Icons.Filled.Cast,
+                            iconBg = IosBlue,
+                            title = "局域网 UPnP / DLNA 音频投屏",
+                            valueText = if (dlnaCastState.isCasting) {
+                                "投屏中 · ${dlnaCastState.activeDevice?.friendlyName.orEmpty()}"
+                            } else {
+                                "音箱 / 电视"
+                            },
+                            onClick = { showDlnaCastSheet = true }
                         )
                     }
                 }
@@ -954,13 +1034,28 @@ fun SettingsScreen(
 
                 // 5.6 数据备份与同步
                 item(key = "sec_backup_restore") {
+                    val davCfg = settings.webDavSyncConfig
+                    val davBadge = when {
+                        webDavSyncState.isSyncing -> "同步中..."
+                        davCfg.enabled && davCfg.isConfigured -> "已开启 · ${davCfg.normalizedDirPath}"
+                        davCfg.isConfigured -> "已配置 · 手动"
+                        else -> "未配置"
+                    }
                     IosSettingsGroup(
                         headerIcon = Icons.Filled.Backup,
                         headerTitle = "数据备份与同步",
-                        footerText = "包含应用设置、NAS 服务器、落雪脚本、收藏列表、自建混合歌单与手动绑定的歌词映射。",
+                        footerText = "WebDAV 自动增量云同步与 iOS 端共用同一协议（AGZ1 压缩 + 30 天软删除墓碑），支持跨平台双向无损合并；完整备份另存为 AlgerMusicPlayer_Backup.json。",
                         cardBg = cardBg,
                         isDark = isDark
                     ) {
+                        IosDetailNavRow(
+                            icon = Icons.Filled.CloudSync,
+                            iconBg = EmeraldAccent,
+                            title = "WebDAV 自动增量云同步",
+                            valueText = davBadge,
+                            onClick = { showWebDavSyncSheet = true }
+                        )
+                        IosGroupDivider(isDark = isDark)
                         IosDetailNavRow(
                             icon = Icons.Filled.FileUpload,
                             iconBg = EmeraldAccent,
@@ -980,7 +1075,7 @@ fun SettingsScreen(
                         IosDetailNavRow(
                             icon = Icons.Filled.CloudUpload,
                             iconBg = IosIndigo,
-                            title = "同步上传到 NAS WebDAV",
+                            title = "上传完整备份到 WebDAV",
                             valueText = if (hasWebDavBackupServer) "已就绪" else "需配置 WebDAV",
                             onClick = onUploadWebDavBackup
                         )
@@ -988,7 +1083,7 @@ fun SettingsScreen(
                         IosDetailNavRow(
                             icon = Icons.Filled.CloudDownload,
                             iconBg = IosTeal,
-                            title = "从 NAS WebDAV 拉取恢复",
+                            title = "从 WebDAV 恢复完整备份",
                             valueText = if (hasWebDavBackupServer) "云端恢复" else "需配置 WebDAV",
                             onClick = onRestoreWebDavBackup
                         )
@@ -1048,6 +1143,27 @@ fun SettingsScreen(
                                 }
                             }
                         )
+                        IosGroupDivider(isDark = isDark)
+                        IosDetailNavRow(
+                            icon = Icons.Filled.ContentCopy,
+                            iconBg = IosTeal,
+                            title = "复制诊断日志（飞行黑匣子）",
+                            valueText = "已自动脱敏",
+                            onClick = {
+                                val report = onBuildFlightDiagnosticReport()
+                                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                cm?.setPrimaryClip(android.content.ClipData.newPlainText("AlgerDiagnosticLog", report))
+                                onShowToast("诊断日志已复制到剪贴板（已自动脱敏 Cookie 与密码）")
+                            }
+                        )
+                        IosGroupDivider(isDark = isDark)
+                        IosDetailNavRow(
+                            icon = Icons.Filled.BugReport,
+                            iconBg = IosOrange,
+                            title = "导出诊断日志文件",
+                            valueText = ".txt 报告",
+                            onClick = { flightLogExportLauncher.launch("AlgerMusicPlayer_DiagnosticLog.txt") }
+                        )
                     }
                 }
             }
@@ -1069,7 +1185,34 @@ fun SettingsScreen(
             )
         }
 
-        if (showUpdateSheet) {
+        if (showDlnaCastSheet) {
+        com.algermusic.player.ui.components.DlnaCastDialog(
+            state = dlnaCastState,
+            currentSongName = currentSongName,
+            onDismiss = { showDlnaCastSheet = false },
+            onScan = onScanDlnaDevices,
+            onCastToDevice = onCastToDlnaDevice,
+            onToggleRemotePlayPause = onToggleDlnaPlayPause,
+            onStopCasting = onStopDlnaCast,
+            onVolumeChange = onDlnaVolumeChange
+        )
+    }
+
+    if (showWebDavSyncSheet) {
+        com.algermusic.player.ui.components.WebDavSyncConfigDialog(
+            initialConfig = settings.webDavSyncConfig,
+            syncState = webDavSyncState,
+            nasWebDavFallback = nasWebDavFallback,
+            onDismiss = { showWebDavSyncSheet = false },
+            onSaveConfig = onSaveWebDavSyncConfig,
+            onTestWriteAccess = onTestWebDavWriteAccess,
+            onSyncNow = onSyncWebDavIncremental,
+            onBrowseDir = onBrowseWebDavDirs,
+            onCreateDir = onCreateWebDavDir
+        )
+    }
+
+    if (showUpdateSheet) {
             AppUpdateLiquidBottomSheet(
                 state = appUpdateState,
                 isDark = isDark,

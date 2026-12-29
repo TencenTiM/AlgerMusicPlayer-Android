@@ -30,8 +30,12 @@ class AlgerMusicApp : Application(), SingletonImageLoader.Factory {
         container.initializeAsync()
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityStarted(activity: Activity) {
+                val wasBackground = startedActivityCount == 0
                 startedActivityCount++
                 isAppForeground = true
+                if (wasBackground) {
+                    container.webDavAutoSyncManager.onAppForeground()
+                }
             }
 
             override fun onActivityStopped(activity: Activity) {
@@ -40,6 +44,7 @@ class AlgerMusicApp : Application(), SingletonImageLoader.Factory {
                     isAppForeground = false
                     container.lyricWidgetUpdater.pushCurrentSnapshotNow()
                     container.desktopWidgetUpdater.pushCurrentSnapshotNow()
+                    container.webDavAutoSyncManager.onAppBackground()
                 }
             }
 

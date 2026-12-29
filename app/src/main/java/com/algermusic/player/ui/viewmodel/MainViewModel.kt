@@ -3714,10 +3714,142 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ---- 配置与歌单完整备份 / 恢复（本地 JSON + NAS WebDAV） ----
+    // ---- 全厂商灵动岛/SuperLyric · 歌词净化 · 飞行黑匣子 · USB DAC 位精确 · DLNA 投屏 ----
+
+    val usbDacStatusFlow: StateFlow<com.algermusic.player.player.UsbDacStatus> =
+        container.usbDacBitPerfectManager.status
+
+    val dlnaCastStateFlow: StateFlow<com.algermusic.player.player.DlnaCastUiState> =
+        container.dlnaCastManager.uiState
+
+    fun setEnableSuperLyricBridge(enabled: Boolean) {
+        container.settingsRepository.updateSettings { it.copy(enableSuperLyricBridge = enabled) }
+    }
+
+    fun setEnableLyricCreditFilter(enabled: Boolean) {
+        container.settingsRepository.updateSettings { it.copy(enableLyricCreditFilter = enabled) }
+        playerController.reloadCurrentLyric()
+    }
+
+    fun setEnableUsbDacBitPerfect(enabled: Boolean) {
+        container.usbDacBitPerfectManager.setEnabled(enabled)
+    }
+
+    fun scanDlnaDevices() {
+        container.dlnaCastManager.scanDevices()
+    }
+
+    fun castCurrentSongToDlna(
+        device: com.algermusic.player.player.DlnaRendererDevice,
+        onResult: (String) -> Unit
+    ) {
+        val song = playerController.uiState.value.currentSong
+        if (song == null) {
+            onResult("请先播放一首歌曲后再投屏")
+            return
+        }
+        val streamUrl = song.playMusicUrl
+            ?.takeIf { it.isNotBlank() }
+            ?: song.localFilePath?.takeIf { it.isNotBlank() }
+            ?: song.localContentUri?.takeIf { it.isNotBlank() }
+            ?: ""
+        viewModelScope.launch {
+            val res = container.dlnaCastManager.castSong(device, song, streamUrl)
+            if (res.isSuccess && playerController.uiState.value.isPlaying) {
+                playerController.pause()
+            }
+            onResult(res.fold(onSuccess = { it }, onFailure = { it.message ?: "DLNA 投屏失败" }))
+        }
+    }
+
+    fun toggleDlnaRemotePlayPause() = container.dlnaCastManager.toggleRemotePlayPause()
+    fun stopDlnaCasting() = container.dlnaCastManager.stopCasting()
+    fun setDlnaRemoteVolume(volume: Int) = container.dlnaCastManager.setRemoteVolume(volume)
+
+    fun buildFlightDiagnosticReport(): String {
+        val s = container.settingsRepository.currentSettings
+        val p = playerController.uiState.value
+        val dac = container.usbDacBitPerfectManager.status.value
+        return com.algermusic.player.player.PlaybackFlightRecorder.exportDiagnosticReport(
+            appVersion = BuildConfig.VERSION_NAME,
+            versionCode = BuildConfig.VERSION_CODE,
+            romInfo = com.algermusic.player.player.DeviceRomDetector.current.label,
+            extraSummary = linkedMapOf(
+                "网易云登录" to if (container.apiClient.hasLoggedInCookie()) "已登录" else "未登录(匿名)",
+                "优先音质" to s.musicQuality,
+                "启用内置音源" to s.enabledMusicSources.joinToString(","),
+                "落雪脚本数" to "${s.lxMusicScripts.size} (启用 ${s.lxMusicScripts.count { it.enabled }})",
+                "当前曲目" to (p.currentSong?.let { "${it.name} [${it.source} -> ${it.resolvedPlatform ?: "none"}]" } ?: "无"),
+                "USB DAC" to dac.signalBadge,
+                "WebDAV 同步" to if (s.webDavSyncConfig.enabled) "已开启 (${s.webDavSyncConfig.normalizedDirPath})" else "未开启"
+            )
+        )
+    }
+
+    fun exportFlightLogToUri(targetUri: Uri, onResult: (String) -> Unit) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val report = buildFlightDiagnosticReport()
+                    app.contentResolver.openOutputStream(targetUri)?.use { out ->
+                        out.write(report.toByteArray(Charsets.UTF_8))
+                    } ?: throw IllegalStateException("无法写入诊断日志文件")
+                }
+            }
+            onResult(res.fold(onSuccess = { "诊断日志已导出" }, onFailure = { "导出失败: ${it.message}" }))
+        }
+    }
+
+    // ---- 配置与歌单完整备份 / 恢复（本地 JSON + NAS WebDAV） & 跨端 WebDAV 自动增量云同步 ----
+
+    val webDavSyncUiState: StateFlow<com.algermusic.player.data.local.WebDavSyncUiState> =
+        container.webDavAutoSyncManager.uiState
 
     fun hasWebDavBackupServer(): Boolean =
-        container.backupRestoreService.findWebDavBackupServer() != null
+        container.backupRestoreService.resolveEffectiveWebDavConfig() != null
+
+    fun findNasWebDavFallbackServer(): com.algermusic.player.model.NasServerConfig? =
+        container.backupRestoreService.findWebDavBackupServer()
+
+    fun saveWebDavSyncConfig(config: com.algermusic.player.data.local.WebDavSyncConfig) {
+        val cleaned = config.ensureDeviceId()
+        container.settingsRepository.updateSettings { s ->
+            s.copy(webDavSyncConfig = cleaned)
+        }
+    }
+
+    fun testWebDavSyncWriteAccess(config: com.algermusic.player.data.local.WebDavSyncConfig) {
+        viewModelScope.launch {
+            container.webDavAutoSyncManager.testConnectionAndWriteAccess(config)
+        }
+    }
+
+    fun syncWebDavIncrementalNow(
+        config: com.algermusic.player.data.local.WebDavSyncConfig? = null,
+        onResult: ((String) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            val res = container.webDavAutoSyncManager.syncNow(overrideConfig = config, isAuto = false)
+            refreshLxScriptCapabilities()
+            onResult?.invoke(res.fold(onSuccess = { it }, onFailure = { it.message ?: "WebDAV 增量同步失败" }))
+        }
+    }
+
+    fun browseWebDavDirectories(config: com.algermusic.player.data.local.WebDavSyncConfig, path: String) {
+        viewModelScope.launch {
+            container.webDavAutoSyncManager.listRemoteDirectories(config, path)
+        }
+    }
+
+    fun createWebDavDirectory(
+        config: com.algermusic.player.data.local.WebDavSyncConfig,
+        parentPath: String,
+        folderName: String
+    ) {
+        viewModelScope.launch {
+            container.webDavAutoSyncManager.createRemoteDirectory(config, parentPath, folderName)
+        }
+    }
 
     fun exportBackupToUri(targetUri: Uri, onResult: (String) -> Unit) {
         viewModelScope.launch {
@@ -3755,28 +3887,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun uploadBackupToWebDav(onResult: (String) -> Unit) {
-        val srv = container.backupRestoreService.findWebDavBackupServer()
-        if (srv == null) {
-            onResult("请先在 NAS 管理中配置一台 WebDAV 服务器")
+        val cfg = container.backupRestoreService.resolveEffectiveWebDavConfig()
+        if (cfg == null) {
+            onResult("请先配置 WebDAV 云同步或在 NAS 管理中添加 WebDAV 服务器")
             return
         }
         viewModelScope.launch {
-            val res = container.backupRestoreService.uploadBackupToWebDav(srv)
+            val res = container.backupRestoreService.uploadBackupToWebDav(cfg)
             onResult(res.fold(
-                onSuccess = { "已云同步备份到 WebDAV (${srv.name})" },
+                onSuccess = { "已上传完整备份到 WebDAV (${cfg.normalizedDirPath})" },
                 onFailure = { it.message ?: "WebDAV 备份上传失败" }
             ))
         }
     }
 
     fun restoreBackupFromWebDav(onResult: (String) -> Unit) {
-        val srv = container.backupRestoreService.findWebDavBackupServer()
-        if (srv == null) {
-            onResult("请先在 NAS 管理中配置一台 WebDAV 服务器")
+        val cfg = container.backupRestoreService.resolveEffectiveWebDavConfig()
+        if (cfg == null) {
+            onResult("请先配置 WebDAV 云同步或在 NAS 管理中添加 WebDAV 服务器")
             return
         }
         viewModelScope.launch {
-            val res = container.backupRestoreService.restoreBackupFromWebDav(srv)
+            val res = container.backupRestoreService.restoreBackupFromWebDav(cfg)
             onResult(res.fold(
                 onSuccess = { s ->
                     container.nasMusicService.registerAllSavedServersAuth()

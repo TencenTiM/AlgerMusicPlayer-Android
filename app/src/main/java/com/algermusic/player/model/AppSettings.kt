@@ -282,6 +282,8 @@ data class AppSettings(
     val remoteControlPort: Int = 31888,
     val nasServers: List<NasServerConfig> = emptyList(),
     val activeNasServerId: String = "",
+    val webDavSyncConfig: com.algermusic.player.data.local.WebDavSyncConfig =
+        com.algermusic.player.data.local.WebDavSyncConfig(),
     val nasCacheWhilePlaying: NasCacheWhilePlayingMode = NasCacheWhilePlayingMode.NO_CACHE,
     val nasNetworkPlayMode: NasNetworkPlayMode = NasNetworkPlayMode.STREAMING,
     val autoPlayOnLaunch: Boolean = false,
@@ -296,6 +298,9 @@ data class AppSettings(
     val audioCacheMaxMb: Int = 500,
     val enableStatusBarLyric: Boolean = false,
     val enableAodLyric: Boolean = false,
+    val enableSuperLyricBridge: Boolean = true,
+    val enableLyricCreditFilter: Boolean = true,
+    val enableUsbDacBitPerfect: Boolean = true,
     val lyricWidgetFontSizeSp: Int = 16,
     val lyricWidgetAutoScale: Boolean = true,
     val widgetShowBackground: Boolean = true,

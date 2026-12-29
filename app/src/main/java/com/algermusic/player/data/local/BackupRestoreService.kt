@@ -98,54 +98,128 @@ class BackupRestoreService(
         }
     }
 
-    private fun buildWebDavBackupUrl(config: NasServerConfig): String {
-        val base = config.serverRootUrl.trimEnd('/')
-        val root = config.rootPath.trim().trim('/')
-        return if (root.isBlank()) {
-            "$base/$WEBDAV_BACKUP_FILENAME"
-        } else {
-            "$base/$root/$WEBDAV_BACKUP_FILENAME"
-        }
+    /**
+     * 优先使用独立的 WebDAV 云同步配置，未配置时回退至已配置的 NAS WebDAV 服务器。
+     */
+    fun resolveEffectiveWebDavConfig(): WebDavSyncConfig? {
+        val syncCfg = settingsRepo.currentSettings.webDavSyncConfig
+        if (syncCfg.isConfigured) return syncCfg
+        val nas = findWebDavBackupServer() ?: return null
+        return WebDavSyncConfig(
+            enabled = false,
+            serverUrl = nas.serverRootUrl,
+            username = nas.username,
+            password = nas.password,
+            remoteDirPath = nas.rootPath.ifBlank { WebDavSyncConfig.DEFAULT_REMOTE_DIR },
+            allowSelfSignedSsl = nas.allowSelfSignedSsl
+        )
     }
 
-    private fun webDavClient(allowSelfSigned: Boolean): OkHttpClient {
+    private fun webDavClient(allowSelfSigned: Boolean, freshPool: Boolean = false): OkHttpClient {
         val b = baseClient.newBuilder()
-            .connectTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+        if (freshPool) {
+            b.connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+        }
         return if (allowSelfSigned) NasAuthRegistry.configureSelfSignedSsl(b).build() else b.build()
     }
 
-    suspend fun uploadBackupToWebDav(config: NasServerConfig): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun uploadBackupToWebDav(config: NasServerConfig): Result<String> {
+        val davCfg = WebDavSyncConfig(
+            serverUrl = config.serverRootUrl,
+            username = config.username,
+            password = config.password,
+            remoteDirPath = config.rootPath.ifBlank { "/" },
+            allowSelfSignedSsl = config.allowSelfSignedSsl
+        )
+        return uploadBackupToWebDav(davCfg)
+    }
+
+    suspend fun uploadBackupToWebDav(config: WebDavSyncConfig): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val payload = exportToJson()
-            val url = buildWebDavBackupUrl(config)
-            val reqBuilder = Request.Builder()
-                .url(url)
-                .put(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            if (config.username.isNotBlank() || config.password.isNotBlank()) {
-                reqBuilder.header("Authorization", Credentials.basic(config.username, config.password, Charsets.UTF_8))
-            }
-            webDavClient(config.allowSelfSignedSsl).newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful && resp.code !in 200..299) {
-                    throw IllegalStateException("WebDAV 上传失败 (HTTP ${resp.code})")
+            val payloadBytes = exportToJson().toByteArray(Charsets.UTF_8)
+            val filePath = WebDavAutoSyncManager.joinRemotePath(config.normalizedDirPath, WEBDAV_BACKUP_FILENAME)
+            val url = WebDavAutoSyncManager.buildRemoteUrl(config.serverUrl, filePath, trailingSlash = false)
+
+            fun putOnce(freshPool: Boolean): Int {
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .header("Connection", "close")
+                    .put(payloadBytes.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                if (config.username.isNotBlank() || config.password.isNotBlank()) {
+                    reqBuilder.header("Authorization", Credentials.basic(config.username, config.password, Charsets.UTF_8))
                 }
+                return webDavClient(config.allowSelfSignedSsl, freshPool).newCall(reqBuilder.build()).execute().use { it.code }
+            }
+
+            var code = try {
+                putOnce(freshPool = false)
+            } catch (_: java.io.IOException) {
+                putOnce(freshPool = true)
+            }
+            if (code == 404 || code == 409) {
+                // 自动逐级 MKCOL 后重试
+                val segments = config.normalizedDirPath.split('/').filter { it.isNotEmpty() }
+                var cur = ""
+                for (seg in segments) {
+                    cur = "$cur/$seg"
+                    runCatching {
+                        val mkUrl = WebDavAutoSyncManager.buildRemoteUrl(config.serverUrl, cur, trailingSlash = true)
+                        val rb = Request.Builder()
+                            .url(mkUrl)
+                            .header("Connection", "close")
+                            .method("MKCOL", ByteArray(0).toRequestBody("application/octet-stream".toMediaType()))
+                        if (config.username.isNotBlank() || config.password.isNotBlank()) {
+                            rb.header("Authorization", Credentials.basic(config.username, config.password, Charsets.UTF_8))
+                        }
+                        webDavClient(config.allowSelfSignedSsl, freshPool = true).newCall(rb.build()).execute().close()
+                    }
+                }
+                code = putOnce(freshPool = true)
+            }
+            if (code !in 200..299) {
+                throw IllegalStateException("WebDAV 上传失败 (HTTP $code)")
             }
             url
         }
     }
 
-    suspend fun restoreBackupFromWebDav(config: NasServerConfig): Result<BackupRestoreSummary> = withContext(Dispatchers.IO) {
+    suspend fun restoreBackupFromWebDav(config: NasServerConfig): Result<BackupRestoreSummary> {
+        val davCfg = WebDavSyncConfig(
+            serverUrl = config.serverRootUrl,
+            username = config.username,
+            password = config.password,
+            remoteDirPath = config.rootPath.ifBlank { "/" },
+            allowSelfSignedSsl = config.allowSelfSignedSsl
+        )
+        return restoreBackupFromWebDav(davCfg)
+    }
+
+    suspend fun restoreBackupFromWebDav(config: WebDavSyncConfig): Result<BackupRestoreSummary> = withContext(Dispatchers.IO) {
         runCatching {
-            val url = buildWebDavBackupUrl(config)
-            val reqBuilder = Request.Builder().url(url).get()
-            if (config.username.isNotBlank() || config.password.isNotBlank()) {
-                reqBuilder.header("Authorization", Credentials.basic(config.username, config.password, Charsets.UTF_8))
+            val filePath = WebDavAutoSyncManager.joinRemotePath(config.normalizedDirPath, WEBDAV_BACKUP_FILENAME)
+            val url = WebDavAutoSyncManager.buildRemoteUrl(config.serverUrl, filePath, trailingSlash = false)
+            fun getOnce(freshPool: Boolean): String {
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .header("Connection", "close")
+                    .get()
+                if (config.username.isNotBlank() || config.password.isNotBlank()) {
+                    reqBuilder.header("Authorization", Credentials.basic(config.username, config.password, Charsets.UTF_8))
+                }
+                return webDavClient(config.allowSelfSignedSsl, freshPool).newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.code == 404) throw IllegalStateException("WebDAV 上尚未找到备份文件 ($WEBDAV_BACKUP_FILENAME)")
+                    if (resp.code == 401) throw IllegalStateException("WebDAV 认证失败 (HTTP 401)")
+                    if (!resp.isSuccessful) throw IllegalStateException("WebDAV 下载失败 (HTTP ${resp.code})")
+                    resp.body?.string().orEmpty()
+                }
             }
-            val raw = webDavClient(config.allowSelfSignedSsl).newCall(reqBuilder.build()).execute().use { resp ->
-                if (resp.code == 404) throw IllegalStateException("WebDAV 上尚未找到备份文件 ($WEBDAV_BACKUP_FILENAME)")
-                if (!resp.isSuccessful) throw IllegalStateException("WebDAV 下载失败 (HTTP ${resp.code})")
-                resp.body?.string().orEmpty()
+            val raw = try {
+                getOnce(freshPool = false)
+            } catch (_: java.io.IOException) {
+                getOnce(freshPool = true)
             }
             importFromJson(raw).getOrThrow()
         }

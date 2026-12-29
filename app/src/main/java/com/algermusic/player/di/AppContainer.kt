@@ -60,9 +60,28 @@ class AppContainer(context: Context) {
     val localScanner = LocalMusicScannerService(appContext, settingsRepository)
     val cueTrackExporter = com.algermusic.player.data.local.CueTrackExporter(appContext, settingsRepository)
     val backupRestoreService = com.algermusic.player.data.local.BackupRestoreService(settingsRepository, okHttpClient)
+    val webDavAutoSyncManager = com.algermusic.player.data.local.WebDavAutoSyncManager(
+        context = appContext,
+        settingsRepo = settingsRepository,
+        baseClient = okHttpClient
+    )
     val remoteControlClient = com.algermusic.player.data.remote.RemoteControlClient(okHttpClient)
     val appUpdateService = com.algermusic.player.data.update.AppUpdateService(appContext, okHttpClient)
     val equalizerAudioProcessor = TenBandEqualizerAudioProcessor()
+    val usbDacBitPerfectManager = com.algermusic.player.player.UsbDacBitPerfectManager(
+        context = appContext,
+        settingsRepo = settingsRepository,
+        eqProcessor = equalizerAudioProcessor
+    )
+    val dlnaLocalHttpProxy = com.algermusic.player.player.DlnaLocalHttpProxy(
+        context = appContext,
+        settingsRepo = settingsRepository,
+        baseClient = okHttpClient
+    )
+    val dlnaCastManager = com.algermusic.player.player.DlnaCastManager(
+        httpProxy = dlnaLocalHttpProxy,
+        baseClient = okHttpClient
+    )
 
     val downloadManager = DownloadManagerService(
         context = appContext,

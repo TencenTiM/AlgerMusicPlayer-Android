@@ -333,6 +333,10 @@ class PlayerController(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                PlaybackFlightRecorder.error(
+                    "PLAY",
+                    "ExoPlayer 播放异常 code=${error.errorCodeName}(${error.errorCode}) song=${_uiState.value.currentSong?.name} msg=${error.message}"
+                )
                 handlePlaybackErrorWithFallback(error)
             }
         })
@@ -904,6 +908,10 @@ class PlayerController(
                 var startedStream: ResolvedPlayableStream? = null
                 suspend fun startPlayback(resolved: ResolvedPlayableStream) {
                     startedStream = resolved
+                    PlaybackFlightRecorder.record(
+                        "PLAY",
+                        "起播《${song.name}》source=${song.source} resolved=${resolved.platform} quality=${resolved.qualityLevel}(${resolved.bitrateKbps}k)"
+                    )
                     if (!song.isLocalSong && resolved.url.startsWith("http", ignoreCase = true)) {
                         prefetchedStreams[cacheKey] = CachedStream(resolved, System.currentTimeMillis())
                     }

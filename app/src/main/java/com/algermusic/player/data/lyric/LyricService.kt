@@ -952,7 +952,12 @@ class LyricService(
         }
     }
 
-    suspend fun getParsedLyric(song: SongItem): ParsedLyric = withContext(Dispatchers.IO) {
+    suspend fun getParsedLyric(song: SongItem): ParsedLyric {
+        val raw = getParsedLyricRaw(song)
+        return LyricCreditFilter.applyIfEnabled(raw, settingsRepo.currentSettings.enableLyricCreditFilter)
+    }
+
+    private suspend fun getParsedLyricRaw(song: SongItem): ParsedLyric = withContext(Dispatchers.IO) {
         if (song.id.isBlank()) {
             return@withContext createFallbackLyric("", "暂无播放歌曲")
         }

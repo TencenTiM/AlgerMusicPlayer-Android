@@ -63,6 +63,14 @@ class SettingsRepository(private val context: Context) {
     private val _customLyricOverrides = MutableStateFlow<Map<String, String>>(emptyMap())
     val customLyricOverridesFlow: StateFlow<Map<String, String>> = _customLyricOverrides.asStateFlow()
 
+    // WebDAV 增量云同步本地变更钩子（记录时间戳、30 天软删除墓碑与 30s 防抖推送）
+    @Volatile
+    var onFavoriteMutated: ((songId: String, isAdded: Boolean) -> Unit)? = null
+    @Volatile
+    var onCustomPlaylistMutated: ((playlistId: String, isDeleted: Boolean) -> Unit)? = null
+    @Volatile
+    var onLxScriptsMutated: ((oldScripts: List<com.algermusic.player.model.LxScriptItem>, newScripts: List<com.algermusic.player.model.LxScriptItem>) -> Unit)? = null
+
     val lyricCacheDir: File by lazy {
         File(context.cacheDir, "lyrics").apply { mkdirs() }
     }
@@ -150,8 +158,12 @@ class SettingsRepository(private val context: Context) {
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        val updated = transform(_settings.value)
+        val old = _settings.value
+        val updated = transform(old)
         _settings.value = updated
+        if (old.lxMusicScripts != updated.lxMusicScripts) {
+            onLxScriptsMutated?.invoke(old.lxMusicScripts, updated.lxMusicScripts)
+        }
         scope.launch {
             saveSettings(updated)
         }
@@ -199,6 +211,7 @@ class SettingsRepository(private val context: Context) {
             nowLiked = true
         }
         _favorites.value = list
+        onFavoriteMutated?.invoke(song.id, nowLiked)
         scope.launch {
             runCatching {
                 context.algerDataStore.edit { prefs ->
@@ -313,6 +326,7 @@ class SettingsRepository(private val context: Context) {
         val updated = listOf(created) + _customPlaylists.value
         _customPlaylists.value = updated
         persistCustomPlaylistsAsync(updated)
+        onCustomPlaylistMutated?.invoke(created.id, false)
         return created
     }
 
@@ -324,12 +338,14 @@ class SettingsRepository(private val context: Context) {
         }
         _customPlaylists.value = updated
         persistCustomPlaylistsAsync(updated)
+        onCustomPlaylistMutated?.invoke(playlistId, false)
     }
 
     fun deleteCustomPlaylist(playlistId: String) {
         val updated = _customPlaylists.value.filterNot { it.id == playlistId }
         _customPlaylists.value = updated
         persistCustomPlaylistsAsync(updated)
+        onCustomPlaylistMutated?.invoke(playlistId, true)
     }
 
     fun addSongToCustomPlaylist(playlistId: String, song: SongItem): Boolean {
@@ -347,6 +363,7 @@ class SettingsRepository(private val context: Context) {
         if (added) {
             _customPlaylists.value = updated
             persistCustomPlaylistsAsync(updated)
+            onCustomPlaylistMutated?.invoke(playlistId, false)
         }
         return added
     }
@@ -366,6 +383,7 @@ class SettingsRepository(private val context: Context) {
         if (addedCount > 0) {
             _customPlaylists.value = updated
             persistCustomPlaylistsAsync(updated)
+            onCustomPlaylistMutated?.invoke(playlistId, false)
         }
         return addedCount
     }
@@ -381,6 +399,7 @@ class SettingsRepository(private val context: Context) {
         }
         _customPlaylists.value = updated
         persistCustomPlaylistsAsync(updated)
+        onCustomPlaylistMutated?.invoke(playlistId, false)
     }
 
     // ==================== 手动绑定/切换歌词覆盖 ====================
@@ -414,6 +433,29 @@ class SettingsRepository(private val context: Context) {
         val updated = _customLyricOverrides.value - songId
         _customLyricOverrides.value = updated
         persistCustomLyricsAsync(updated)
+    }
+
+    /**
+     * WebDAV 增量同步合并结果写回本地（仅更新受同步字段，保留本机设备设置与 WebDAV 配置）。
+     */
+    suspend fun applyWebDavMergedData(
+        favorites: List<SongItem>,
+        customPlaylists: List<CustomPlaylist>,
+        lxScripts: List<com.algermusic.player.model.LxScriptItem>
+    ) {
+        _favorites.value = favorites
+        _customPlaylists.value = customPlaylists
+        val curSettings = _settings.value
+        val activeStillExists = lxScripts.any { it.id == curSettings.activeLxMusicApiId }
+        val updatedSettings = curSettings.copy(
+            lxMusicScripts = lxScripts,
+            activeLxMusicApiId = if (activeStillExists) curSettings.activeLxMusicApiId else lxScripts.firstOrNull()?.id.orEmpty()
+        )
+        saveSettings(updatedSettings)
+        context.algerDataStore.edit { prefs ->
+            prefs[keyFavorites] = json.encodeToString(favorites)
+        }
+        persistCustomPlaylistsAsync(customPlaylists)
     }
 
     // ==================== 备份恢复整表替换 ====================
