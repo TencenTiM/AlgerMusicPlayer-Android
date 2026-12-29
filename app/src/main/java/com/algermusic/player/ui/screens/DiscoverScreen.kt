@@ -82,6 +82,7 @@ fun DiscoverScreen(
     onOpenAlbumPlaza: () -> Unit = {},
     onOpenRadioPlaza: () -> Unit = {},
     onOpenQqMusic: () -> Unit,
+    onOpenKugouMusic: () -> Unit = {},
     onOpenQishuiMusic: () -> Unit = {},
     onOpenThirdPartyZone: () -> Unit = {},
     onOpenBilibili: () -> Unit,
@@ -241,7 +242,7 @@ fun DiscoverScreen(
                         }
                     }
 
-                    // 磨砂玻璃专区分段胶囊
+                    // 磨砂玻璃专区分段胶囊（顺序严格对齐跨端规范：精选 → QQ音乐 → 酷狗音乐 → 汽水音乐 → 新歌速递 → 歌手 → 第三方专区 → 其余入口）
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -258,12 +259,32 @@ fun DiscoverScreen(
                         }
                         item {
                             GlassZonePill(
-                                label = "歌单广场",
+                                label = "QQ音乐",
                                 selected = false,
                                 isDark = isDark,
                                 glassSurface = glassSurface,
                                 glassBorderBrush = glassBorderBrush,
-                                onClick = onOpenPlaylistPlaza
+                                onClick = onOpenQqMusic
+                            )
+                        }
+                        item {
+                            GlassZonePill(
+                                label = "酷狗音乐",
+                                selected = false,
+                                isDark = isDark,
+                                glassSurface = glassSurface,
+                                glassBorderBrush = glassBorderBrush,
+                                onClick = onOpenKugouMusic
+                            )
+                        }
+                        item {
+                            GlassZonePill(
+                                label = "汽水音乐",
+                                selected = false,
+                                isDark = isDark,
+                                glassSurface = glassSurface,
+                                glassBorderBrush = glassBorderBrush,
+                                onClick = onOpenQishuiMusic
                             )
                         }
                         item {
@@ -288,6 +309,26 @@ fun DiscoverScreen(
                         }
                         item {
                             GlassZonePill(
+                                label = "第三方专区",
+                                selected = false,
+                                isDark = isDark,
+                                glassSurface = glassSurface,
+                                glassBorderBrush = glassBorderBrush,
+                                onClick = onOpenThirdPartyZone
+                            )
+                        }
+                        item {
+                            GlassZonePill(
+                                label = "歌单广场",
+                                selected = false,
+                                isDark = isDark,
+                                glassSurface = glassSurface,
+                                glassBorderBrush = glassBorderBrush,
+                                onClick = onOpenPlaylistPlaza
+                            )
+                        }
+                        item {
+                            GlassZonePill(
                                 label = "新碟",
                                 selected = false,
                                 isDark = isDark,
@@ -304,36 +345,6 @@ fun DiscoverScreen(
                                 glassSurface = glassSurface,
                                 glassBorderBrush = glassBorderBrush,
                                 onClick = onOpenRadioPlaza
-                            )
-                        }
-                        item {
-                            GlassZonePill(
-                                label = "第三方音源",
-                                selected = false,
-                                isDark = isDark,
-                                glassSurface = glassSurface,
-                                glassBorderBrush = glassBorderBrush,
-                                onClick = onOpenThirdPartyZone
-                            )
-                        }
-                        item {
-                            GlassZonePill(
-                                label = "QQ音乐",
-                                selected = false,
-                                isDark = isDark,
-                                glassSurface = glassSurface,
-                                glassBorderBrush = glassBorderBrush,
-                                onClick = onOpenQqMusic
-                            )
-                        }
-                        item {
-                            GlassZonePill(
-                                label = "汽水音乐",
-                                selected = false,
-                                isDark = isDark,
-                                glassSurface = glassSurface,
-                                glassBorderBrush = glassBorderBrush,
-                                onClick = onOpenQishuiMusic
                             )
                         }
                         item {

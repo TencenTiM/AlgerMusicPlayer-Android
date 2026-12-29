@@ -96,7 +96,11 @@ class PlayerController(
     private val downloadManager: com.algermusic.player.data.download.DownloadManagerService? = null
 ) {
     companion object {
-        private const val PREFETCH_TTL_MS = 10 * 60_000L
+        private const val ONLINE_PREFETCH_TTL_MS = 180_000L
+        private const val LOCAL_NAS_PREFETCH_TTL_MS = 300_000L
+        private const val PREFETCH_DELAY_MS = 800L
+        private const val DELAYED_CACHE_WARM_MS = 2_500L
+        private const val FIRST_FRAME_STALL_WATCHDOG_MS = 2_500L
         const val SLEEP_TIMER_AFTER_CURRENT_SONG = -1
 
         /**
@@ -203,6 +207,9 @@ class PlayerController(
     private var loadJob: Job? = null
     private var losslessUpgradeJob: Job? = null
     private var prefetchJob: Job? = null
+    private var prefetchRenewJob: Job? = null
+    private var delayedStreamCacheJob: Job? = null
+    private var firstFrameWatchdogJob: Job? = null
     private var qualityProbeJob: Job? = null
     private var lastProbedSongId: String? = null
     private val failedPlatformsForCurrentSong = mutableSetOf<String>()
@@ -216,6 +223,8 @@ class PlayerController(
     private var lastSleepEndTimeMs: Long? = null
     private var suppressAutoAdvance = false
     private val prefetchedStreams = ConcurrentHashMap<String, CachedStream>()
+    private val preloadedLyrics = ConcurrentHashMap<String, Pair<Long, ParsedLyric>>()
+    private val renewingSongIds = ConcurrentHashMap.newKeySet<String>()
     private val verifiedNasCoverCache = ConcurrentHashMap<String, String>()
     private val _verifiedNasCoverFlow = MutableStateFlow<Map<String, String>>(emptyMap())
     val verifiedNasCoverFlow: StateFlow<Map<String, String>> = _verifiedNasCoverFlow.asStateFlow()
@@ -315,8 +324,10 @@ class PlayerController(
                 _uiState.update { it.copy(isPlaying = isPlaying) }
                 if (isPlaying) {
                     startPositionTicker()
+                    scheduleDelayedBackgroundStreamCache(controller)
                 } else {
                     stopPositionTicker()
+                    delayedStreamCacheJob?.cancel()
                     saveCurrentPlaybackSnapshot()
                 }
             }
@@ -324,8 +335,16 @@ class PlayerController(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 val buffering = playbackState == Player.STATE_BUFFERING
                 _uiState.update { it.copy(isBuffering = buffering) }
+                if (buffering) {
+                    scheduleFirstFrameStallWatchdog(controller)
+                } else {
+                    firstFrameWatchdogJob?.cancel()
+                }
                 if (playbackState == Player.STATE_READY) {
                     checkQishuiRuntimePreviewGuard(controller)
+                    if (controller.isPlaying) {
+                        scheduleDelayedBackgroundStreamCache(controller)
+                    }
                 }
                 if (playbackState == Player.STATE_ENDED && !suppressAutoAdvance) {
                     onSongEndedNaturally()
@@ -795,6 +814,9 @@ class PlayerController(
                     )
                     val fadeSec = settingsRepo.currentSettings.crossfadeDurationSec.coerceIn(0, 8)
                     val songId = curState.currentSong?.id
+                    if (!songId.isNullOrBlank() && dur > 30_000L && pos > 10_000L) {
+                        maybeRenewNextSongPrefetch(songId, pos, dur)
+                    }
                     if (fadeSec > 0 && dur > 15_000L && !songId.isNullOrBlank()) {
                         val fadeMs = fadeSec * 1000L
                         val remaining = dur - pos
@@ -831,6 +853,9 @@ class PlayerController(
         loadJob?.cancel()
         losslessUpgradeJob?.cancel()
         prefetchJob?.cancel()
+        prefetchRenewJob?.cancel()
+        delayedStreamCacheJob?.cancel()
+        firstFrameWatchdogJob?.cancel()
         nasPlayBehaviorJob?.cancel()
         qualityProbeJob?.cancel()
         failedPlatformsForCurrentSong.clear()
@@ -876,13 +901,16 @@ class PlayerController(
             )
         }
 
-        probeAvailableQualitiesForCurrentSong(forceRefresh = true)
+        // 懒加载音质探测：切歌时不再并发探测 6 档真实音质，避免与首帧缓冲争抢带宽（打开音质面板时再按需探测并缓存）
         settingsRepo.addRecentSong(song)
 
-        // 并发拉取歌词与 NAS 无标签曲目的严格在线封面校验（无严格匹配则 100% 保持原样，绝不乱配）
+        // 优先命中预解析歌词（0ms 秒出），未命中时再后台拉取，同时执行 NAS 无标签严格封面校验
         scope.launch {
             launch { maybeVerifyAndApplyNasCover(song) }
-            val lyric = lyricService.getParsedLyric(song)
+            val preloaded = preloadedLyrics[song.id]?.takeIf {
+                System.currentTimeMillis() - it.first < LOCAL_NAS_PREFETCH_TTL_MS
+            }?.second
+            val lyric = preloaded ?: lyricService.getParsedLyric(song)
             if (_uiState.value.currentSong?.id == song.id) {
                 _uiState.update { it.copy(parsedLyric = lyric) }
                 _playbackProgress.update { prog ->
@@ -901,8 +929,13 @@ class PlayerController(
             try {
                 val settings = settingsRepo.currentSettings
                 val cacheKey = "${song.id}|${activePlatform.orEmpty()}|${forceQuality ?: settings.musicQuality}"
+                val ttlMs = if (song.isLocalSong || song.source.equals("nas", ignoreCase = true)) {
+                    LOCAL_NAS_PREFETCH_TTL_MS
+                } else {
+                    ONLINE_PREFETCH_TTL_MS
+                }
                 val cached = prefetchedStreams[cacheKey]?.takeIf {
-                    System.currentTimeMillis() - it.cachedAtMs < PREFETCH_TTL_MS
+                    System.currentTimeMillis() - it.cachedAtMs < ttlMs
                 }?.stream
 
                 var startedStream: ResolvedPlayableStream? = null
@@ -1521,10 +1554,115 @@ class PlayerController(
         suppressAutoAdvance = false
     }
 
+    /**
+     * 稳播 2.5s 后才启动后台流预缓存（首帧带宽完全隔离，切歌立即取消）
+     */
+    private fun scheduleDelayedBackgroundStreamCache(controller: MediaController) {
+        delayedStreamCacheJob?.cancel()
+        val song = _uiState.value.currentSong ?: return
+        val url = song.playMusicUrl.orEmpty()
+        if (song.isLocalSong || song.source.equals("nas", ignoreCase = true)) return
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return
+
+        delayedStreamCacheJob = scope.launch {
+            delay(DELAYED_CACHE_WARM_MS)
+            val current = _uiState.value.currentSong ?: return@launch
+            if (current.id != song.id || !controller.isPlaying) return@launch
+            withContext(Dispatchers.IO) {
+                AudioStreamCache.precache(context, url, 0L, 512L * 1024L, timeoutMs = 6_000L)
+            }
+        }
+    }
+
+    /**
+     * 首帧卡死看门狗：开播 STATE_BUFFERING 超过 2.5s 无进度自动切换备用解灰源
+     */
+    private fun scheduleFirstFrameStallWatchdog(controller: MediaController) {
+        firstFrameWatchdogJob?.cancel()
+        val song = _uiState.value.currentSong ?: return
+        if (song.isLocalSong || song.source.equals("nas", ignoreCase = true)) return
+        if (controller.currentPosition > 1_200L) return
+        if (isExplicitSingleSource(_uiState.value.activeForcePlatform)) return
+
+        firstFrameWatchdogJob = scope.launch {
+            delay(FIRST_FRAME_STALL_WATCHDOG_MS)
+            val current = _uiState.value.currentSong ?: return@launch
+            if (current.id != song.id) return@launch
+            if (controller.playbackState == Player.STATE_BUFFERING && controller.currentPosition <= 500L && currentFallbackAttempts < 2) {
+                PlaybackFlightRecorder.record("WATCHDOG", "首帧缓冲超 2.5s 卡死，自动切换备用音源：${song.name}")
+                handlePlaybackErrorWithFallback(
+                    PlaybackException(
+                        "首帧缓冲超时 (2.5s)",
+                        null,
+                        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+                    )
+                )
+            }
+        }
+    }
+
+    /**
+     * 下一首零流量 URL+歌词 主动无感续签：
+     * - 距离曲终 4s < remaining <= 25s 且缓存年龄 >= 60s
+     * - 或缓存年龄 >= 120s
+     * - 或尚无预解析结果且 remaining <= 28s
+     */
+    private fun maybeRenewNextSongPrefetch(currentSongId: String, positionMs: Long, durationMs: Long) {
+        val state = _uiState.value
+        val queue = state.queue
+        if (queue.size <= 1) return
+        val idx = queue.indexOfFirst { it.id == currentSongId }
+        if (idx < 0) return
+        val nextSong = queue[(idx + 1) % queue.size]
+        if (nextSong.isLocalSong) return
+        val activePlat = state.activeForcePlatform
+        val quality = settingsRepo.currentSettings.musicQuality
+        val cacheKey = "${nextSong.id}|${activePlat.orEmpty()}|$quality"
+        val now = System.currentTimeMillis()
+        val existing = prefetchedStreams[cacheKey]
+        val remainingMs = (durationMs - positionMs).coerceAtLeast(0L)
+        val ageMs = if (existing != null) now - existing.cachedAtMs else Long.MAX_VALUE
+
+        val needsRenew = when {
+            existing == null && remainingMs <= 28_000L -> true
+            existing != null && ageMs >= 120_000L -> true
+            existing != null && remainingMs in 4_001L..25_000L && ageMs >= 60_000L -> true
+            else -> false
+        }
+        if (!needsRenew || !renewingSongIds.add(cacheKey)) return
+
+        prefetchRenewJob = scope.launch {
+            try {
+                val resolved = withContext(Dispatchers.IO) {
+                    resolvePlayableStream(
+                        song = nextSong,
+                        forcePlatform = activePlat,
+                        forceQuality = null,
+                        allowFastStart = false
+                    )?.stream
+                }
+                if (resolved != null && resolved.url.isNotBlank()) {
+                    prefetchedStreams[cacheKey] = CachedStream(resolved, System.currentTimeMillis())
+                }
+                if (!preloadedLyrics.containsKey(nextSong.id)) {
+                    val lyric = withContext(Dispatchers.IO) { runCatching { lyricService.getParsedLyric(nextSong) }.getOrNull() }
+                    if (lyric != null && lyric.lines.isNotEmpty()) {
+                        preloadedLyrics[nextSong.id] = System.currentTimeMillis() to lyric
+                    }
+                }
+            } finally {
+                renewingSongIds.remove(cacheKey)
+            }
+        }
+    }
+
+    /**
+     * 开播 800ms 后以低优先级静默预解析队列中接下来 1~2 首歌曲的 URL 与歌词（零额外音频流量）。
+     */
     private fun schedulePrefetchNextSong(currentSongId: String) {
         prefetchJob?.cancel()
         prefetchJob = scope.launch {
-            delay(300L)
+            delay(PREFETCH_DELAY_MS)
             val state = _uiState.value
             val queue = state.queue
             if (queue.size <= 1) return@launch
@@ -1534,59 +1672,56 @@ class PlayerController(
             val quality = settings.musicQuality
             val activePlat = state.activeForcePlatform
 
-            // 并行预解析队列后续 3 首歌曲：先缓存最快可用流兜底，再覆盖为最高音质，并预热下一首前 256KB 磁盘缓存
-            val lookaheadCount = minOf(3, queue.size - 1)
+            val lookaheadCount = minOf(2, queue.size - 1)
+            val now = System.currentTimeMillis()
             val targets = (1..lookaheadCount).mapNotNull { offset ->
                 val nextSong = queue[(idx + offset) % queue.size]
-                if (nextSong.isLocalSong) return@mapNotNull null
-                if (activePlat == null && findDownloadedLocalStream(nextSong) != null) return@mapNotNull null
+                val ttlMs = if (nextSong.isLocalSong || nextSong.source.equals("nas", ignoreCase = true)) {
+                    LOCAL_NAS_PREFETCH_TTL_MS
+                } else {
+                    ONLINE_PREFETCH_TTL_MS
+                }
                 val cacheKey = "${nextSong.id}|${activePlat.orEmpty()}|$quality"
                 val existing = prefetchedStreams[cacheKey]
-                if (existing != null && System.currentTimeMillis() - existing.cachedAtMs < PREFETCH_TTL_MS) {
-                    return@mapNotNull null
-                }
-                Triple(offset, nextSong, cacheKey)
+                val streamFresh = nextSong.isLocalSong ||
+                    (activePlat == null && findDownloadedLocalStream(nextSong) != null) ||
+                    (existing != null && now - existing.cachedAtMs < ttlMs)
+                val lyricFresh = preloadedLyrics[nextSong.id]?.let { now - it.first < LOCAL_NAS_PREFETCH_TTL_MS } == true
+                if (streamFresh && lyricFresh) return@mapNotNull null
+                Triple(nextSong, cacheKey, streamFresh)
             }
             if (targets.isEmpty()) return@launch
 
-            // 先独占预解析紧邻的下一首（最快就绪并预热前 256KB 磁盘缓存），再并行预解析后续 2 首，避免争抢 WebView 通道
-            suspend fun prefetchOne(offset: Int, nextSong: SongItem, cacheKey: String) {
-                val resolved = withContext(Dispatchers.IO) {
-                    resolvePlayableStream(
-                        song = nextSong,
-                        forcePlatform = activePlat,
-                        forceQuality = null,
-                        allowFastStart = false,
-                        onEarly = { early ->
-                            if (early.url.isNotBlank()) {
-                                val cur = prefetchedStreams[cacheKey]?.stream
-                                if (cur == null ||
-                                    MusicQualityLevel.getQualityRank(early.qualityLevel) > MusicQualityLevel.getQualityRank(cur.qualityLevel)
-                                ) {
-                                    prefetchedStreams[cacheKey] = CachedStream(early, System.currentTimeMillis())
+            for ((nextSong, cacheKey, streamFresh) in targets) {
+                if (!streamFresh) {
+                    val resolved = withContext(Dispatchers.IO) {
+                        resolvePlayableStream(
+                            song = nextSong,
+                            forcePlatform = activePlat,
+                            forceQuality = null,
+                            allowFastStart = false,
+                            onEarly = { early ->
+                                if (early.url.isNotBlank()) {
+                                    val cur = prefetchedStreams[cacheKey]?.stream
+                                    if (cur == null ||
+                                        MusicQualityLevel.getQualityRank(early.qualityLevel) > MusicQualityLevel.getQualityRank(cur.qualityLevel)
+                                    ) {
+                                        prefetchedStreams[cacheKey] = CachedStream(early, System.currentTimeMillis())
+                                    }
                                 }
                             }
-                        }
-                    )?.stream
-                }
-
-                if (resolved != null && resolved.url.isNotBlank()) {
-                    prefetchedStreams[cacheKey] = CachedStream(resolved, System.currentTimeMillis())
-                    if (offset == 1 && (resolved.url.startsWith("http://", true) || resolved.url.startsWith("https://", true))) {
-                        withContext(Dispatchers.IO) {
-                            AudioStreamCache.precache(context, resolved.url, 0L, 256 * 1024L, timeoutMs = 4_000L)
-                        }
+                        )?.stream
+                    }
+                    if (resolved != null && resolved.url.isNotBlank()) {
+                        prefetchedStreams[cacheKey] = CachedStream(resolved, System.currentTimeMillis())
                     }
                 }
-            }
-
-            val first = targets.first()
-            prefetchOne(first.first, first.second, first.third)
-            val rest = targets.drop(1)
-            if (rest.isNotEmpty()) {
-                coroutineScope {
-                    rest.forEach { (offset, nextSong, cacheKey) ->
-                        launch { prefetchOne(offset, nextSong, cacheKey) }
+                if (preloadedLyrics[nextSong.id] == null) {
+                    val lyric = withContext(Dispatchers.IO) {
+                        runCatching { lyricService.getParsedLyric(nextSong) }.getOrNull()
+                    }
+                    if (lyric != null && lyric.lines.isNotEmpty()) {
+                        preloadedLyrics[nextSong.id] = System.currentTimeMillis() to lyric
                     }
                 }
             }

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="44dp"
+    android:height="44dp"
+    android:viewportWidth="44"
+    android:viewportHeight="44">
+    <!-- 纯净 QQ 音乐绿黄渐变风格底板（无活动宣传字、无 WEB 角标） -->
+    <path
+        android:fillColor="#22C55E"
+        android:pathData="M11,0 L33,0 C39.08,0 44,4.92 44,11 L44,33 C44,39.08 39.08,44 33,44 L11,44 C4.92,44 0,39.08 0,33 L0,11 C0,4.92 4.92,0 11,0 Z" />
+    <!-- 经典亮黄双音符造型 -->
+    <path
+        android:fillColor="#FFEB3B"
+        android:pathData="M21,11 L32,9 C33.1,8.8 34,9.6 34,10.7 L34,27.2 C34,30.2 31.4,32.5 28.1,32.5 C25.2,32.5 23,30.6 23,28.1 C23,25.6 25.2,23.8 28.1,23.8 C29.1,23.8 30.0,24.0 30.8,24.4 L30.8,14.8 L22.2,16.4 L22.2,30.2 C22.2,33.2 19.6,35.5 16.3,35.5 C13.4,35.5 11.2,33.6 11.2,31.1 C11.2,28.6 13.4,26.8 16.3,26.8 C17.3,26.8 18.2,27.0 19.0,27.4 L19.0,12.8 C19.0,11.9 19.9,11.2 21,11 Z" />
+</vector>

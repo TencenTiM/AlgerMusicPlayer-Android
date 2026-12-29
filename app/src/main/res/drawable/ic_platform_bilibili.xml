@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="44dp"
+    android:height="44dp"
+    android:viewportWidth="44"
+    android:viewportHeight="44">
+    <!-- 纯净 B 站粉圆角底板（无活动宣传字、无 WEB 角标） -->
+    <path
+        android:fillColor="#FB7299"
+        android:pathData="M11,0 L33,0 C39.08,0 44,4.92 44,11 L44,33 C44,39.08 39.08,44 33,44 L11,44 C4.92,44 0,39.08 0,33 L0,11 C0,4.92 4.92,0 11,0 Z" />
+    <!-- 小电视天线 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M16.2,11.5 L19.4,15.0 M27.8,11.5 L24.6,15.0"
+        android:strokeWidth="2.4"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+    <!-- 小电视屏幕外框 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M13.2,15.2 L30.8,15.2 C33.0,15.2 34.6,16.8 34.6,19.0 L34.6,29.0 C34.6,31.2 33.0,32.8 30.8,32.8 L13.2,32.8 C11.0,32.8 9.4,31.2 9.4,29.0 L9.4,19.0 C9.4,16.8 11.0,15.2 13.2,15.2 Z"
+        android:strokeWidth="2.5"
+        android:strokeColor="#FFFFFF" />
+    <!-- 双眼 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M16.4,21.4 C17.5,21.4 18.4,22.3 18.4,23.4 C18.4,24.5 17.5,25.4 16.4,25.4 C15.3,25.4 14.4,24.5 14.4,23.4 C14.4,22.3 15.3,21.4 16.4,21.4 Z M27.6,21.4 C28.7,21.4 29.6,22.3 29.6,23.4 C29.6,24.5 28.7,25.4 27.6,25.4 C26.5,25.4 25.6,24.5 25.6,23.4 C25.6,22.3 26.5,21.4 27.6,21.4 Z" />
+</vector>

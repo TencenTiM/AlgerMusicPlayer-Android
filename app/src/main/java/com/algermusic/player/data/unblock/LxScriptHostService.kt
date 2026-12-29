@@ -279,20 +279,25 @@ class LxScriptHostService(
             return false
         }
 
+        private val staticPlatformsCache = ConcurrentHashMap<String, List<String>>()
+
         /**
-         * 静态提取脚本声明的平台列表（在沙箱初始化前即可按源隔离曲库）。
+         * 静态提取脚本声明的平台列表（按内容指纹内存缓存，在 UI 渲染与切页时零重复正则/字符串扫描）。
          */
         fun extractStaticDeclaredPlatforms(scriptContent: String): List<String> {
-            val found = mutableListOf<String>()
-            for (key in KNOWN_PLATFORMS) {
-                if (scriptContent.contains("\"$key\"", ignoreCase = true) ||
-                    scriptContent.contains("'$key'", ignoreCase = true) ||
-                    scriptContent.contains("$key:", ignoreCase = true)
-                ) {
-                    found.add(key)
+            val cacheKey = "${scriptContent.length}|${scriptContent.take(64).hashCode()}|${scriptContent.takeLast(64).hashCode()}"
+            return staticPlatformsCache.getOrPut(cacheKey) {
+                val found = mutableListOf<String>()
+                for (key in KNOWN_PLATFORMS) {
+                    if (scriptContent.contains("\"$key\"", ignoreCase = true) ||
+                        scriptContent.contains("'$key'", ignoreCase = true) ||
+                        scriptContent.contains("$key:", ignoreCase = true)
+                    ) {
+                        found.add(key)
+                    }
                 }
+                found
             }
-            return found
         }
 
         /**
@@ -643,6 +648,41 @@ class LxScriptHostService(
         }
     }
 
+    private data class StaticScriptDeclaration(
+        val platforms: List<String>,
+        val qualities: List<String>
+    )
+
+    private val staticDeclarationCache = ConcurrentHashMap<String, StaticScriptDeclaration>()
+
+    private fun parseStaticDeclarationCached(script: LxScriptItem): StaticScriptDeclaration {
+        val content = script.scriptContent
+        val cacheKey = "${script.id}|${content.length}|${content.take(64).hashCode()}|${content.takeLast(64).hashCode()}"
+        return staticDeclarationCache.getOrPut(cacheKey) {
+            val platforms = mutableListOf<String>()
+            val qualities = mutableListOf<String>()
+            for (key in KNOWN_PLATFORMS) {
+                if (content.contains("\"$key\"", ignoreCase = true) ||
+                    content.contains("'$key'", ignoreCase = true) ||
+                    content.contains("$key:", ignoreCase = true)
+                ) {
+                    platforms.add(key)
+                }
+            }
+            for (q in ALL_LX_QUALITIES) {
+                if (content.contains("\"$q\"", ignoreCase = true) ||
+                    content.contains("'$q'", ignoreCase = true)
+                ) {
+                    qualities.add(q)
+                }
+            }
+            StaticScriptDeclaration(
+                platforms = platforms.ifEmpty { listOf("tx", "wy", "kg", "kw", "mg") },
+                qualities = qualities
+            )
+        }
+    }
+
     fun getScriptCapabilitiesSummary(script: LxScriptItem): Pair<List<String>, String> {
         val platforms = mutableListOf<String>()
         val qualities = linkedSetOf<String>()
@@ -659,22 +699,9 @@ class LxScriptHostService(
                 }
             }
         } else {
-            val content = script.scriptContent
-            for (key in KNOWN_PLATFORMS) {
-                if (content.contains("\"$key\"", ignoreCase = true) ||
-                    content.contains("'$key'", ignoreCase = true) ||
-                    content.contains("$key:", ignoreCase = true)
-                ) {
-                    platforms.add(key)
-                }
-            }
-            for (q in KNOWN_QUALITIES) {
-                if (content.contains("\"$q\"", ignoreCase = true) ||
-                    content.contains("'$q'", ignoreCase = true)
-                ) {
-                    qualities.add(q)
-                }
-            }
+            val cached = parseStaticDeclarationCached(script)
+            platforms.addAll(cached.platforms)
+            qualities.addAll(cached.qualities)
         }
 
         if (platforms.isEmpty()) {
@@ -695,7 +722,7 @@ class LxScriptHostService(
     }
 
     /**
-     * 直接返回脚本声明的音质列表（不触发 6 并发 musicUrl 探测，防止 429 限流）。
+     * 直接返回脚本声明的音质列表（静态声明已内存缓存，绝不在 UI 渲染帧重复扫描正则或拉起 WebView）。
      */
     fun getDeclaredQualities(script: LxScriptItem, song: SongItem? = null): List<String> {
         val state = runners[script.id]
@@ -715,10 +742,8 @@ class LxScriptHostService(
             }
             if (merged.isNotEmpty()) return merged.toList()
         }
-        return ALL_LX_QUALITIES.filter { q ->
-            script.scriptContent.contains("\"$q\"", ignoreCase = true) ||
-                script.scriptContent.contains("'$q'", ignoreCase = true)
-        }.ifEmpty { listOf("flac24bit", "flac", "320k", "128k") }
+        return parseStaticDeclarationCached(script).qualities
+            .ifEmpty { listOf("flac24bit", "flac", "320k", "128k") }
     }
 
     private val scriptHealthScore = ConcurrentHashMap<String, Int>()
@@ -811,6 +836,7 @@ class LxScriptHostService(
      * 记录 verifiedPlatformsByScript[scriptId] 仅向 UI 暴露实测通过的平台。
      */
     suspend fun probeScriptLatency(script: LxScriptItem): Long = withContext(Dispatchers.IO) {
+        clearCircuitBreaker(script.id)
         val t0 = System.currentTimeMillis()
         val state = try {
             withTimeoutOrNull(8_000L) { ensureScriptInitialized(script) }
@@ -1085,7 +1111,30 @@ class LxScriptHostService(
         Result.success(script.copy(scriptContent = updatedContent))
     }
 
-    private fun recordScriptOutcome(scriptId: String, success: Boolean) {
+    fun clearCircuitBreaker(scriptId: String) {
+        if (scriptId.isBlank()) return
+        scriptCooldownUntilMs.remove(scriptId)
+        scriptFailStreak[scriptId] = 0
+    }
+
+    fun isCircuitBroken(scriptId: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        return (scriptCooldownUntilMs[scriptId] ?: 0L) > nowMs
+    }
+
+    private fun lxQualityRank(quality: String, url: String): Int {
+        val q = quality.lowercase()
+        return when {
+            q == "master" -> 7
+            q == "atmos_plus" || q == "atmos" -> 6
+            q == "hires" || q == "flac24bit" -> 5
+            q == "flac" || url.contains(".flac", ignoreCase = true) -> 4
+            q == "320k" || url.contains("M800", ignoreCase = true) -> 3
+            q == "192k" -> 2
+            else -> 1
+        }
+    }
+
+    internal fun recordScriptOutcome(scriptId: String, success: Boolean, nowMs: Long = System.currentTimeMillis()) {
         if (success) {
             scriptFailStreak[scriptId] = 0
             scriptCooldownUntilMs.remove(scriptId)
@@ -1096,10 +1145,25 @@ class LxScriptHostService(
             scriptFailStreak[scriptId] = streak
             val prev = scriptHealthScore[scriptId] ?: 0
             scriptHealthScore[scriptId] = (prev - 2).coerceAtLeast(-20)
-            if (streak >= 2) {
-                scriptCooldownUntilMs[scriptId] = System.currentTimeMillis() + 3 * 60_000L
-            }
+            // 10 分钟熔断器（600s）：脚本报错、超时、返回试听语音广告或不可用时立即熔断，避免切歌重复撞墙
+            scriptCooldownUntilMs[scriptId] = nowMs + 600_000L
         }
+    }
+
+    internal fun selectWaveCandidates(
+        allScripts: List<LxScriptItem>,
+        activeScriptId: String?,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<LxScriptItem> {
+        val enabled = allScripts.filter { it.enabled && it.scriptContent.isNotBlank() }
+        if (enabled.isEmpty()) return emptyList()
+        val comparator = compareByDescending<LxScriptItem> { !activeScriptId.isNullOrBlank() && it.id == activeScriptId }
+            .thenByDescending { scriptHealthScore[it.id] ?: 0 }
+            .thenBy { _scriptLatencyMs.value[it.id] ?: Long.MAX_VALUE }
+        val healthy = enabled.filter { !isCircuitBroken(it.id, nowMs) }.sortedWith(comparator)
+        if (healthy.isNotEmpty()) return healthy
+        // 仅当全部脚本均处于熔断期时，放行排序前 2 名作为兜底重试
+        return enabled.sortedWith(comparator).take(2)
     }
 
     suspend fun getMusicUrlFromScripts(
@@ -1109,22 +1173,20 @@ class LxScriptHostService(
         preferQuality: String,
         urlValidator: (suspend (String) -> Boolean)? = null
     ): LxMatchedUrl? {
-        val now = System.currentTimeMillis()
-        val ordered = allScripts
-            .filter { it.enabled && it.scriptContent.isNotBlank() }
-            .sortedWith(
-                compareByDescending<LxScriptItem> { (scriptCooldownUntilMs[it.id] ?: 0L) <= now }
-                    .thenByDescending { !activeScriptId.isNullOrBlank() && it.id == activeScriptId }
-                    .thenByDescending { scriptHealthScore[it.id] ?: 0 }
-            )
-        if (ordered.isEmpty()) return null
+        val candidates = selectWaveCandidates(allScripts, activeScriptId)
+        if (candidates.isEmpty()) return null
 
-        val wantsLossless = preferQuality.startsWith("flac", ignoreCase = true)
-        var fallback: LxMatchedUrl? = null
-        val waveConcurrency = 12
+        val wantsLossless = preferQuality.startsWith("flac", ignoreCase = true) ||
+            preferQuality.equals("hires", ignoreCase = true) ||
+            preferQuality.equals("master", ignoreCase = true)
+        val wantsHigh = preferQuality.equals("320k", ignoreCase = true)
+        var bestFallback: LxMatchedUrl? = null
+        var bestFallbackRank = -1
+        // Top-3 并发分波竞速：第 1 波前 3 个最快健康脚本，未命中再第 2 波 4~6 号，避免一次风暴压垮限流
+        val waveConcurrency = 3
         val matchStartMs = System.currentTimeMillis()
 
-        for (wave in ordered.chunked(waveConcurrency)) {
+        for (wave in candidates.take(6).chunked(waveConcurrency)) {
             val waveJob = SupervisorJob()
             val waveScope = CoroutineScope(waveJob + Dispatchers.IO)
             val result = try {
@@ -1163,11 +1225,9 @@ class LxScriptHostService(
                     val url = res?.url.orEmpty()
                     if (url.isBlank()) continue
 
-                    val isLossless = res!!.quality.startsWith("flac", ignoreCase = true) ||
-                        url.contains(".flac", ignoreCase = true)
-                    val wantsHigh = preferQuality.equals("320k", ignoreCase = true)
-                    val isHighOrBetter = isLossless || res.quality.equals("320k", ignoreCase = true) ||
-                        url.contains("M800", ignoreCase = true)
+                    val rank = lxQualityRank(res!!.quality, url)
+                    val isLossless = rank >= 4
+                    val isHighOrBetter = rank >= 3
                     val meets = when {
                         wantsLossless -> isLossless
                         wantsHigh -> isHighOrBetter
@@ -1178,19 +1238,21 @@ class LxScriptHostService(
                         android.util.Log.i("UnblockTrace", "lx win script=${res.scriptName} q=${res.quality} cost=${System.currentTimeMillis() - matchStartMs}ms")
                         break
                     }
-                    if (fallback == null) fallback = res
+                    if (rank > bestFallbackRank) {
+                        bestFallback = res
+                        bestFallbackRank = rank
+                    }
                     if (graceDeadlineMs == Long.MAX_VALUE && pending.isNotEmpty()) {
-                        graceDeadlineMs = System.currentTimeMillis() + 1500L
+                        graceDeadlineMs = System.currentTimeMillis() + 1_200L
                     }
                 }
                 hit
             } finally {
-                // 不再被 coroutineScope 阻塞等待慢/死脚本的同步 OkHttp.execute() 超时
                 waveJob.cancel()
             }
             if (result != null) return result
         }
-        return fallback
+        return bestFallback
     }
 
     suspend fun getMusicUrlFromSingleScript(
@@ -1200,6 +1262,7 @@ class LxScriptHostService(
         urlValidator: (suspend (String) -> Boolean)? = null
     ): LxMatchedUrl? {
         if (script.scriptContent.isBlank()) return null
+        clearCircuitBreaker(script.id)
         return evaluateSingleScript(
             script = script,
             song = song,

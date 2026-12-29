@@ -28,7 +28,9 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -247,9 +249,11 @@ fun PlayerScreen(
     hideHeroCover: Boolean = false,
     onHeroCoverBoundsChanged: (Rect) -> Unit = {},
     hasExternalOverlay: Boolean = false,
-    onBackdropReady: (com.kyant.backdrop.Backdrop) -> Unit = {}
+    onBackdropReady: (com.kyant.backdrop.Backdrop) -> Unit = {},
+    onShowToast: (String) -> Unit = {}
 ) {
     val song = playerState.currentSong
+    var showCoverPreview by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val view = LocalView.current
     val isDarkTheme = LocalIsDarkTheme.current
@@ -594,7 +598,8 @@ fun PlayerScreen(
                 onOpenDrivingMode = onOpenDrivingMode,
                 onOpenLyricSearch = onOpenLyricSearch,
                 onToggleTranslation = onToggleTranslation,
-                lyricLayoutMode = lyricLayoutMode
+                lyricLayoutMode = lyricLayoutMode,
+                onLongPressCover = { if (song != null) showCoverPreview = true }
             )
         } else {
         val tabletMetrics = com.algermusic.player.ui.components.rememberTabletLayoutMetrics()
@@ -702,6 +707,7 @@ fun PlayerScreen(
                             pillBg = pillTrackBg,
                             onOpenSourceAndQuality = onOpenSourceAndQuality,
                             onToggleLyric = { showLyricMode = true },
+                            onLongPressCover = { if (song != null) showCoverPreview = true },
                             onSwipeNext = onNext,
                             onSwipePrevious = onPrevious,
                             onSwipeDownCollapse = onCollapse,
@@ -1056,6 +1062,14 @@ fun PlayerScreen(
             activeAccent = activeAccent,
             backdrop = playerContentBackdrop,
             onDismiss = { showSongInfoSheet = false }
+        )
+    }
+
+    if (showCoverPreview && song != null) {
+        com.algermusic.player.ui.components.CoverPreviewSaveDialog(
+            song = song,
+            onDismiss = { showCoverPreview = false },
+            onResultToast = onShowToast
         )
     }
 }
@@ -1823,6 +1837,7 @@ private fun AlgerWavySeekBar(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CoverViewSection(
     song: SongItem?,
@@ -1838,6 +1853,7 @@ private fun CoverViewSection(
     pillBg: Color,
     onOpenSourceAndQuality: () -> Unit,
     onToggleLyric: () -> Unit,
+    onLongPressCover: () -> Unit = {},
     onSwipeNext: () -> Unit,
     onSwipePrevious: () -> Unit,
     onSwipeDownCollapse: () -> Unit,
@@ -1921,20 +1937,24 @@ private fun CoverViewSection(
                     modifier = Modifier
                         .weight(1f, fill = false)
                         .then(horizontalSwipeModifier)
-                        .clickable(onClick = onToggleLyric)
+                        .combinedClickable(
+                            onClick = onToggleLyric,
+                            onLongClick = onLongPressCover
+                        )
                 )
             }
             PlayerStyle.APPLE_IMMERSIVE -> {
-                // 全屏封面已在底层全宽无边距铺满顶部；中部留白承接左右切歌/点击切歌词手势
+                // 全屏封面已在底层全宽无边距铺满顶部；中部留白承接左右切歌/点击切歌词/长按保存原图手势
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
                         .then(horizontalSwipeModifier)
-                        .clickable(
+                        .combinedClickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
-                            onClick = onToggleLyric
+                            onClick = onToggleLyric,
+                            onLongClick = onLongPressCover
                         )
                 )
             }
@@ -1951,6 +1971,12 @@ private fun CoverViewSection(
                     modifier = Modifier
                         .weight(1f, fill = false)
                         .then(horizontalSwipeModifier)
+                        .combinedClickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onToggleLyric,
+                            onLongClick = onLongPressCover
+                        )
                 )
             }
             PlayerStyle.CASSETTE_RETRO -> {
@@ -1963,7 +1989,10 @@ private fun CoverViewSection(
                     modifier = Modifier
                         .weight(1f, fill = false)
                         .then(horizontalSwipeModifier)
-                        .clickable(onClick = onToggleLyric)
+                        .combinedClickable(
+                            onClick = onToggleLyric,
+                            onLongClick = onLongPressCover
+                        )
                 )
             }
             else -> {
@@ -1977,7 +2006,10 @@ private fun CoverViewSection(
                         .sizeIn(maxWidth = 356.dp, maxHeight = 356.dp)
                         .aspectRatio(1f)
                         .then(horizontalSwipeModifier)
-                        .clickable(onClick = onToggleLyric)
+                        .combinedClickable(
+                            onClick = onToggleLyric,
+                            onLongClick = onLongPressCover
+                        )
                 ) {
                     CoverArtImage(
                         model = song?.highResCoverUrl,

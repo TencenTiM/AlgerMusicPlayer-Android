@@ -392,6 +392,32 @@ data class AuthUiState(
 )
 
 @Immutable
+data class KugouZoneUiState(
+    val profile: com.algermusic.player.data.api.KugouUserProfile? = null,
+    val createdPlaylists: List<PlaylistItem> = emptyList(),
+    val collectedPlaylists: List<PlaylistItem> = emptyList(),
+    val featuredPlaylists: List<PlaylistItem> = emptyList(),
+    val charts: List<PlaylistItem> = emptyList(),
+    val searchQuery: String = "",
+    val searchResults: List<SongItem> = emptyList(),
+    val isLoading: Boolean = false,
+    val isRefreshingAccount: Boolean = false,
+    val isSearching: Boolean = false,
+    val isLoggingIn: Boolean = false,
+    val qrKey: String? = null,
+    val qrImageBase64: String? = null,
+    val qrStatusText: String = "",
+    val qrPendingNickname: String = "",
+    val smsSending: Boolean = false,
+    val smsHint: String? = null,
+    val multiAccounts: List<com.algermusic.player.data.api.KugouMultiAccountCandidate> = emptyList(),
+    val loginError: String? = null,
+    val selectedPlaylist: PlaylistItem? = null,
+    val selectedPlaylistSongs: List<SongItem> = emptyList(),
+    val isLoadingPlaylistSongs: Boolean = false
+)
+
+@Immutable
 data class CommentsUiState(
     val song: SongItem? = null,
     val isLoading: Boolean = false,
@@ -567,10 +593,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var lastNasFingerprint: String? = null
 
     private var thirdPartyLoadJob: Job? = null
+    private val thirdPartyPlaylistsCache = java.util.concurrent.ConcurrentHashMap<String, List<PlaylistItem>>()
+    private val thirdPartySongsCache = java.util.concurrent.ConcurrentHashMap<String, List<SongItem>>()
 
     private var suggestionJob: Job? = null
     private var qrPollingJob: Job? = null
     private var qqQrPollingJob: Job? = null
+    private var kugouQrPollingJob: Job? = null
+
+    private val _kugouZone = MutableStateFlow(KugouZoneUiState())
+    val kugouZone: StateFlow<KugouZoneUiState> = _kugouZone.asStateFlow()
 
     init {
         viewModelScope.launch {
@@ -583,6 +615,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val s = container.settingsRepository.currentSettings
             if (s.qqMusicUin.isNotBlank() || s.qqMusicCookie.isNotBlank()) {
                 launch { refreshQqProfileAndPlaylists() }
+            }
+            if (s.kugouToken.isNotBlank() && s.kugouUserId.isNotBlank()) {
+                _kugouZone.update { it.copy(profile = container.kugouAuthService.getSavedProfile()) }
+                launch { refreshKugouProfileAndPlaylists() }
             }
             if (s.bilibiliCookie.isNotBlank()) {
                 launch { refreshBilibiliAccount() }
@@ -2458,6 +2494,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val defaultCat = ThirdPartyMusicService.getPlaylistCategories(catalogKey).firstOrNull()?.first ?: ""
         val defaultBoard = ThirdPartyMusicService.getBoards(catalogKey).firstOrNull()?.first ?: "hot"
+        val plKey = "$catalogKey|$defaultCat|1"
+        val songKey = "$catalogKey|$defaultBoard"
+        val cachedPls = thirdPartyPlaylistsCache[plKey].orEmpty()
+        val cachedSongs = thirdPartySongsCache[songKey].orEmpty()
+        val hasCached = if (cur.viewMode == "playlists") cachedPls.isNotEmpty() else cachedSongs.isNotEmpty()
         _thirdPartyZone.update {
             it.copy(
                 catalogKey = catalogKey,
@@ -2466,12 +2507,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isSearchActive = false,
                 searchQuery = "",
                 playlistPage = 1,
-                playlists = emptyList(),
-                songs = emptyList(),
+                playlists = cachedPls,
+                songs = cachedSongs,
+                isLoading = !hasCached,
                 errorMessage = null
             )
         }
-        loadThirdPartyContent(resetPage = true)
+        if (!hasCached) {
+            loadThirdPartyContent(resetPage = true)
+        }
     }
 
     fun setThirdPartyViewMode(viewMode: String) {
@@ -2583,6 +2627,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         page = page,
                         pageSize = 24
                     )
+                    if (pls.isNotEmpty()) {
+                        thirdPartyPlaylistsCache["${state.catalogKey}|${state.categoryKey}|$page"] = pls
+                    }
                     _thirdPartyZone.update {
                         it.copy(
                             playlists = pls,
@@ -2595,6 +2642,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         sourceKey = state.catalogKey,
                         boardKey = state.boardKey
                     )
+                    if (list.isNotEmpty()) {
+                        thirdPartySongsCache["${state.catalogKey}|${state.boardKey}"] = list
+                    }
                     _thirdPartyZone.update {
                         it.copy(
                             songs = list,
@@ -4213,5 +4263,337 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshQqRadioSongs() {
         val radio = _qqRadioDetail.value.radio ?: return
         openQqRadioDetail(radio)
+    }
+
+    // ==================== 酷狗官方账号、云歌单与专区 ====================
+
+    fun loadKugouZone(force: Boolean = false) {
+        val cur = _kugouZone.value
+        if (cur.isLoading) return
+        viewModelScope.launch {
+            if (cur.profile == null) {
+                container.kugouAuthService.getSavedProfile()?.let { saved ->
+                    _kugouZone.update { it.copy(profile = saved) }
+                }
+            }
+            val needCatalog = force || (cur.featuredPlaylists.isEmpty() && cur.charts.isEmpty())
+            val s = container.settingsRepository.currentSettings
+            val hasAccount = s.kugouToken.isNotBlank() && s.kugouUserId.isNotBlank()
+            if (hasAccount && (force || cur.createdPlaylists.isEmpty())) {
+                launch { refreshKugouProfileAndPlaylists() }
+            }
+            if (!needCatalog) return@launch
+            _kugouZone.update { it.copy(isLoading = true) }
+            val featured = runCatching {
+                container.thirdPartyMusicService.getRecommendPlaylists(sourceKey = "kg", categoryKey = "", page = 1, pageSize = 24)
+            }.getOrDefault(emptyList())
+            val charts = ThirdPartyMusicService.getBoards("kg").mapIndexed { idx, (boardKey, boardName) ->
+                PlaylistItem(
+                    id = 900_000L + idx,
+                    source = "kugou",
+                    name = boardName,
+                    coverImgUrl = featured.getOrNull(idx)?.safeCoverImgUrl.orEmpty(),
+                    creatorName = "酷狗官方榜",
+                    thirdPartyId = "kgboard:$boardKey"
+                )
+            }
+            _kugouZone.update {
+                it.copy(
+                    featuredPlaylists = featured,
+                    charts = charts,
+                    isLoading = false
+                )
+            }
+        }
+    }
+
+    fun refreshKugouProfileAndPlaylists(onDone: ((String) -> Unit)? = null) {
+        viewModelScope.launch {
+            _kugouZone.update { it.copy(isRefreshingAccount = true) }
+            val profileRes = container.kugouAuthService.fetchMyProfile()
+            val playlistsRes = container.kugouAuthService.fetchUserPlaylists()
+            val latestProfile = profileRes.getOrNull() ?: container.kugouAuthService.getSavedProfile()
+            val playlists = playlistsRes.getOrNull()
+            _kugouZone.update {
+                it.copy(
+                    profile = latestProfile,
+                    createdPlaylists = playlists?.createdPlaylists ?: it.createdPlaylists,
+                    collectedPlaylists = playlists?.collectedPlaylists ?: it.collectedPlaylists,
+                    isRefreshingAccount = false
+                )
+            }
+            val total = (playlists?.createdPlaylists?.size ?: 0) + (playlists?.collectedPlaylists?.size ?: 0)
+            onDone?.invoke(
+                if (latestProfile != null) "酷狗账号已刷新（同步 $total 个云歌单）"
+                else "酷狗账号刷新失败，请检查网络或重新登录"
+            )
+        }
+    }
+
+    fun startKugouQrLogin() {
+        kugouQrPollingJob?.cancel()
+        viewModelScope.launch {
+            _kugouZone.update {
+                it.copy(
+                    isLoggingIn = true,
+                    qrKey = null,
+                    qrImageBase64 = null,
+                    qrStatusText = "正在生成酷狗官方二维码...",
+                    qrPendingNickname = "",
+                    loginError = null
+                )
+            }
+            val created = container.kugouAuthService.createQrCode()
+            created.onFailure { ex ->
+                _kugouZone.update {
+                    it.copy(
+                        isLoggingIn = false,
+                        loginError = ex.message ?: "生成酷狗二维码失败"
+                    )
+                }
+            }.onSuccess { qr ->
+                _kugouZone.update {
+                    it.copy(
+                        isLoggingIn = false,
+                        qrKey = qr.qrKey,
+                        qrImageBase64 = qr.qrImageBase64,
+                        qrStatusText = "请使用酷狗音乐 App 扫码登录",
+                        loginError = null
+                    )
+                }
+                kugouQrPollingJob = viewModelScope.launch {
+                    repeat(90) {
+                        kotlinx.coroutines.delay(2_000L)
+                        val poll = container.kugouAuthService.pollQrCodeStatus(qr.qrKey)
+                        when (poll.status) {
+                            0 -> {
+                                _kugouZone.update { it.copy(qrStatusText = poll.message, loginError = poll.message) }
+                                return@launch
+                            }
+                            2 -> {
+                                _kugouZone.update {
+                                    it.copy(
+                                        qrStatusText = poll.message,
+                                        qrPendingNickname = poll.pendingNickname
+                                    )
+                                }
+                            }
+                            4 -> {
+                                _kugouZone.update {
+                                    it.copy(
+                                        profile = poll.profile,
+                                        qrKey = null,
+                                        qrImageBase64 = null,
+                                        qrStatusText = "登录成功",
+                                        loginError = null
+                                    )
+                                }
+                                refreshKugouProfileAndPlaylists()
+                                return@launch
+                            }
+                            else -> {
+                                _kugouZone.update { it.copy(qrStatusText = poll.message) }
+                            }
+                        }
+                    }
+                    _kugouZone.update { it.copy(qrStatusText = "二维码已超时，请点击刷新") }
+                }
+            }
+        }
+    }
+
+    fun cancelKugouQrLogin() {
+        kugouQrPollingJob?.cancel()
+        kugouQrPollingJob = null
+    }
+
+    fun sendKugouSmsCode(mobile: String, onResult: (Boolean, String) -> Unit) {
+        viewModelScope.launch {
+            _kugouZone.update { it.copy(smsSending = true, loginError = null, smsHint = null) }
+            val res = container.kugouAuthService.sendMobileCode(mobile)
+            res.onSuccess { msg ->
+                _kugouZone.update { it.copy(smsSending = false, smsHint = msg) }
+                onResult(true, msg)
+            }.onFailure { ex ->
+                val msg = ex.message ?: "发送短信验证码失败"
+                _kugouZone.update { it.copy(smsSending = false, loginError = msg) }
+                onResult(false, msg)
+            }
+        }
+    }
+
+    fun loginKugouWithSmsCode(
+        mobile: String,
+        code: String,
+        selectedUserId: String? = null,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        viewModelScope.launch {
+            _kugouZone.update { it.copy(isLoggingIn = true, loginError = null) }
+            when (val res = container.kugouAuthService.loginByVerifyCode(mobile, code, selectedUserId)) {
+                is com.algermusic.player.data.api.KugouSmsLoginResult.Success -> {
+                    _kugouZone.update {
+                        it.copy(
+                            isLoggingIn = false,
+                            profile = res.profile,
+                            multiAccounts = emptyList(),
+                            loginError = null
+                        )
+                    }
+                    refreshKugouProfileAndPlaylists()
+                    onResult(true, "酷狗登录成功：${res.profile.nickname}")
+                }
+                is com.algermusic.player.data.api.KugouSmsLoginResult.NeedsAccountSelection -> {
+                    _kugouZone.update {
+                        it.copy(
+                            isLoggingIn = false,
+                            multiAccounts = res.accounts,
+                            loginError = null
+                        )
+                    }
+                    onResult(false, "检测到该手机号关联多个酷狗账号，请选择一个登录")
+                }
+                is com.algermusic.player.data.api.KugouSmsLoginResult.Failure -> {
+                    _kugouZone.update { it.copy(isLoggingIn = false, loginError = res.message) }
+                    onResult(false, res.message)
+                }
+            }
+        }
+    }
+
+    fun loginKugouWithManualCredential(rawInput: String, onResult: (Boolean, String) -> Unit) {
+        viewModelScope.launch {
+            _kugouZone.update { it.copy(isLoggingIn = true, loginError = null) }
+            val res = container.kugouAuthService.loginWithManualTokenOrCookie(rawInput)
+            res.onSuccess { profile ->
+                _kugouZone.update { it.copy(isLoggingIn = false, profile = profile, loginError = null) }
+                refreshKugouProfileAndPlaylists()
+                onResult(true, "酷狗登录成功：${profile.nickname}")
+            }.onFailure { ex ->
+                val msg = ex.message ?: "酷狗凭证解析失败"
+                _kugouZone.update { it.copy(isLoggingIn = false, loginError = msg) }
+                onResult(false, msg)
+            }
+        }
+    }
+
+    fun clearKugouMultiAccounts() {
+        _kugouZone.update { it.copy(multiAccounts = emptyList(), loginError = null) }
+    }
+
+    fun logoutKugou() {
+        kugouQrPollingJob?.cancel()
+        container.kugouAuthService.logout()
+        _kugouZone.update {
+            it.copy(
+                profile = null,
+                createdPlaylists = emptyList(),
+                collectedPlaylists = emptyList(),
+                qrKey = null,
+                qrImageBase64 = null,
+                multiAccounts = emptyList(),
+                loginError = null
+            )
+        }
+    }
+
+    fun searchKugouCatalog(query: String) {
+        val q = query.trim()
+        _kugouZone.update { it.copy(searchQuery = query) }
+        if (q.isBlank()) {
+            _kugouZone.update { it.copy(searchResults = emptyList(), isSearching = false) }
+            return
+        }
+        viewModelScope.launch {
+            _kugouZone.update { it.copy(isSearching = true) }
+            val songs = runCatching {
+                container.thirdPartyMusicService.searchSongs(sourceKey = "kg", keyword = q, page = 1, pageSize = 35)
+            }.getOrDefault(emptyList())
+            _kugouZone.update { it.copy(searchResults = songs, isSearching = false) }
+        }
+    }
+
+    fun openKugouPlaylistDetail(playlist: PlaylistItem) {
+        viewModelScope.launch {
+            _kugouZone.update {
+                it.copy(
+                    selectedPlaylist = playlist,
+                    selectedPlaylistSongs = emptyList(),
+                    isLoadingPlaylistSongs = true
+                )
+            }
+            val songs = when {
+                playlist.thirdPartyId.startsWith("kgcloud:") -> {
+                    container.kugouAuthService.fetchPlaylistTracks(playlist.thirdPartyId)
+                        .getOrDefault(emptyList())
+                }
+                playlist.thirdPartyId.startsWith("kgboard:") -> {
+                    val boardKey = playlist.thirdPartyId.removePrefix("kgboard:")
+                    runCatching { container.thirdPartyMusicService.getBoardSongs("kg", boardKey) }
+                        .getOrDefault(emptyList())
+                }
+                else -> {
+                    runCatching {
+                        container.thirdPartyMusicService.getPlaylistDetail(playlist)?.tracks.orEmpty()
+                    }.getOrDefault(emptyList())
+                }
+            }
+            _kugouZone.update {
+                it.copy(
+                    selectedPlaylistSongs = songs,
+                    isLoadingPlaylistSongs = false
+                )
+            }
+        }
+    }
+
+    /**
+     * 一键退出全部音乐平台账号：
+     * 仅清理网易云、QQ、酷狗、B 站会话及 WebView 对应域名 Cookie；
+     * 完整保留本地曲库、自建歌单、NAS 与 WebDAV 配置。
+     */
+    fun logoutAllMusicPlatforms() {
+        logout()
+        logoutQq()
+        logoutKugou()
+        logoutBilibili()
+        runCatching {
+            val cm = android.webkit.CookieManager.getInstance()
+            val domains = listOf(
+                "https://music.163.com",
+                "https://y.qq.com",
+                "https://xui.ptlogin2.qq.com",
+                "https://www.kugou.com",
+                "https://gateway.kugou.com",
+                "https://www.bilibili.com"
+            )
+            domains.forEach { domain ->
+                val raw = cm.getCookie(domain).orEmpty()
+                raw.split(";").forEach { pair ->
+                    val name = pair.substringBefore("=").trim()
+                    if (name.isNotBlank()) {
+                        cm.setCookie(domain, "$name=; Max-Age=0; path=/")
+                    }
+                }
+            }
+            cm.flush()
+        }
+    }
+
+    fun buildAccountSummaryText(): String {
+        val parts = mutableListOf<String>()
+        if (_auth.value.userProfile != null || settingsFlow.value.neteaseCookie.isNotBlank()) {
+            parts.add("网易云")
+        }
+        if (_qqMusic.value.profile != null || settingsFlow.value.qqMusicCookie.isNotBlank() || settingsFlow.value.qqMusicUin.isNotBlank()) {
+            parts.add("QQ")
+        }
+        if (_kugouZone.value.profile != null || (settingsFlow.value.kugouToken.isNotBlank() && settingsFlow.value.kugouUserId.isNotBlank())) {
+            parts.add("酷狗")
+        }
+        if (_bilibili.value.isLoggedIn || settingsFlow.value.bilibiliCookie.isNotBlank()) {
+            parts.add("B站")
+        }
+        return if (parts.isEmpty()) "未登录" else parts.joinToString(" · ")
     }
 }

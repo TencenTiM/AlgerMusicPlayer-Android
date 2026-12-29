@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="44dp"
+    android:height="44dp"
+    android:viewportWidth="44"
+    android:viewportHeight="44">
+    <!-- 纯净网易云红圆角底板（无活动宣传字、无 WEB 角标） -->
+    <path
+        android:fillColor="#E60026"
+        android:pathData="M11,0 L33,0 C39.08,0 44,4.92 44,11 L44,33 C44,39.08 39.08,44 33,44 L11,44 C4.92,44 0,39.08 0,33 L0,11 C0,4.92 4.92,0 11,0 Z" />
+    <!-- 经典音符与螺旋圆环 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M23.5,11.5 C26.6,10.9 29.8,12.1 30.8,14.6 C27.8,13.9 25.4,15.3 25.4,18.2 L25.4,26.6 C25.4,29.5 23.0,31.6 20.1,31.6 C17.2,31.6 15.0,29.4 15.0,26.6 C15.0,23.8 17.3,21.6 20.1,21.6 C21.5,21.6 22.7,22.2 23.6,23.1"
+        android:strokeWidth="2.8"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M15.2,17.3 C12.4,19.4 10.6,22.8 10.6,26.6 C10.6,32.2 15.3,36.6 21.3,36.6 C27.3,36.6 32.6,32.0 32.6,25.8 C32.6,22.4 31.0,19.4 28.4,17.5"
+        android:strokeWidth="2.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+</vector>

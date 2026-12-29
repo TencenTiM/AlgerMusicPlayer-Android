@@ -133,6 +133,9 @@ sealed interface SubPage {
     data object Settings : SubPage
     data object NeteaseWebLogin : SubPage
     data object QqMusic : SubPage
+    data object KugouZone : SubPage
+    data object KugouPlaylistDetail : SubPage
+    data object AccountManagement : SubPage
     data object QishuiMusic : SubPage
     data object QqQuickLogin : SubPage
     data class QqPlaylistDetail(val dissId: String) : SubPage
@@ -192,6 +195,7 @@ fun MainScreen(
     val downloadTasks by viewModel.downloadTasksFlow.collectAsState()
     val completedDownloads by viewModel.completedDownloadsFlow.collectAsState()
     val qqState by viewModel.qqMusic.collectAsState()
+    val kugouState by viewModel.kugouZone.collectAsState()
     val bilibiliState by viewModel.bilibili.collectAsState()
     val mvState by viewModel.mv.collectAsState()
     val mvPlayerState by viewModel.mvPlayer.collectAsState()
@@ -221,6 +225,8 @@ fun MainScreen(
     val subPage: SubPage = subPageStack.lastOrNull()?.page ?: SubPage.None
     val drawerState = rememberAlgerSlideDrawerState(initialOpen = false)
     val snackbarHostState = remember { SnackbarHostState() }
+    val topToastState = com.algermusic.player.ui.components.rememberGlobalTopToastState()
+    val showTopToast: (String) -> Unit = remember(topToastState) { { msg -> topToastState.show(msg) } }
     val uiScope = rememberCoroutineScope()
 
     fun pushSubPage(page: SubPage, reopenDrawerOnPop: Boolean = false) {
@@ -267,6 +273,7 @@ fun MainScreen(
     var showSleepTimerSheet by remember { mutableStateOf(false) }
     var showLoginDialog by remember { mutableStateOf(false) }
     var showSourceQualitySheet by remember { mutableStateOf(false) }
+    var showWebDavDialogFromAccount by remember { mutableStateOf(false) }
 
     LaunchedEffect(openPlayerSignal) {
         if (openPlayerSignal > 0 && playerState.currentSong != null) {
@@ -287,7 +294,7 @@ fun MainScreen(
     LaunchedEffect(playerState.statusMessage) {
         val msg = playerState.statusMessage
         if (!msg.isNullOrBlank()) {
-            snackbarHostState.showSnackbar(msg)
+            showTopToast(msg)
             viewModel.playerController.clearStatusMessage()
         }
     }
@@ -494,7 +501,12 @@ fun MainScreen(
             drawerState = drawerState,
             gesturesEnabled = (subPage == SubPage.None && !playerExpanded),
             drawerContent = {
+                val accountSummaryText = remember(authState.userProfile, qqState.profile, kugouState.profile, bilibiliState.isLoggedIn, settings.neteaseCookie, settings.qqMusicCookie, settings.qqMusicUin, settings.kugouToken, settings.kugouUserId, settings.bilibiliCookie) {
+                    viewModel.buildAccountSummaryText()
+                }
                 AlgerNavigationDrawerSheet(
+                    accountSummary = accountSummaryText,
+                    accountLoggedIn = accountSummaryText != "未登录",
                     eqConfig = playerState.equalizerConfig,
                     currentQuality = settings.musicQuality,
                     enabledLxCount = settings.lxMusicScripts.count { it.enabled },
@@ -506,6 +518,11 @@ fun MainScreen(
                         ?: settings.nasServers.firstOrNull()?.name
                         ?: "飞牛 fnOS",
                     nasConfigured = settings.nasServers.isNotEmpty(),
+                    onOpenAccountManagement = {
+                        closeDrawerAndRun {
+                            pushSubPage(SubPage.AccountManagement, reopenDrawerOnPop = true)
+                        }
+                    },
                     onOpenEqualizer = { closeDrawerAndRun { showEqSheet = true } },
                     onOpenSourceAndQuality = { closeDrawerAndRun { showSourceQualitySheet = true } },
                     onOpenThirdPartyZone = {
@@ -584,6 +601,10 @@ fun MainScreen(
                                         onOpenAlbumPlaza = { pushSubPage(SubPage.NeteaseAlbumPlaza) },
                                         onOpenRadioPlaza = { pushSubPage(SubPage.NeteaseRadioPlaza) },
                                         onOpenQqMusic = { pushSubPage(SubPage.QqMusic) },
+                                        onOpenKugouMusic = {
+                                            viewModel.loadKugouZone()
+                                            pushSubPage(SubPage.KugouZone)
+                                        },
                                         onOpenQishuiMusic = {
                                             viewModel.loadQishuiInitial()
                                             pushSubPage(SubPage.QishuiMusic)
@@ -1097,7 +1118,7 @@ fun MainScreen(
                                     uiScope.launch { snackbarHostState.showSnackbar(msg) }
                                 }
                             },
-                            onShowToast = { msg -> uiScope.launch { snackbarHostState.showSnackbar(msg) } },
+                            onShowToast = { msg -> showTopToast(msg) },
                             onExportBackupUri = { uri ->
                                 viewModel.exportBackupToUri(uri) { msg -> uiScope.launch { snackbarHostState.showSnackbar(msg) } }
                             },
@@ -1113,6 +1134,84 @@ fun MainScreen(
                         )
 
                         SubPage.NeteaseWebLogin, SubPage.QqQuickLogin -> Unit
+
+                        SubPage.AccountManagement -> com.algermusic.player.ui.screens.AccountManagementScreen(
+                            settings = settings,
+                            authState = authState,
+                            qqState = qqState,
+                            kugouState = kugouState,
+                            bilibiliState = bilibiliState,
+                            onBack = { popSubPage() },
+                            onOpenNeteaseLogin = { showLoginDialog = true },
+                            onRefreshNetease = {
+                                uiScope.launch { viewModel.refreshAuthState() }
+                                showTopToast("正在刷新网易云账号与歌单...")
+                            },
+                            onLogoutNetease = { viewModel.logout() },
+                            onOpenQqZoneOrLogin = { pushSubPage(SubPage.QqMusic) },
+                            onOpenQqQuickLogin = { pushSubPage(SubPage.QqQuickLogin) },
+                            onLogoutQq = { viewModel.logoutQq() },
+                            onStartKugouQr = { viewModel.startKugouQrLogin() },
+                            onCancelKugouQr = { viewModel.cancelKugouQrLogin() },
+                            onSendKugouSms = { m, cb -> viewModel.sendKugouSmsCode(m, cb) },
+                            onLoginKugouSms = { m, c, u, cb -> viewModel.loginKugouWithSmsCode(m, c, u, cb) },
+                            onLoginKugouManual = { raw, cb -> viewModel.loginKugouWithManualCredential(raw, cb) },
+                            onClearKugouMultiAccounts = { viewModel.clearKugouMultiAccounts() },
+                            onRefreshKugou = { viewModel.refreshKugouProfileAndPlaylists { msg -> showTopToast(msg) } },
+                            onLogoutKugou = { viewModel.logoutKugou() },
+                            onSaveBilibiliCookie = { viewModel.saveBilibiliCookie(it) },
+                            onLogoutBilibili = { viewModel.logoutBilibili() },
+                            onOpenNasMusic = {
+                                viewModel.openNasInitial()
+                                pushSubPage(SubPage.NasMusic)
+                            },
+                            onOpenWebDavSync = { showWebDavDialogFromAccount = true },
+                            onLogoutAllMusicPlatforms = { viewModel.logoutAllMusicPlatforms() },
+                            onShowToast = showTopToast
+                        )
+
+                        SubPage.KugouZone -> com.algermusic.player.ui.screens.KugouZoneScreen(
+                            state = kugouState,
+                            currentSongId = currentSongId,
+                            isPlaying = isPlaying,
+                            isFavorite = isFav,
+                            onBack = { popSubPage() },
+                            onLoadZone = { viewModel.loadKugouZone() },
+                            onRefreshAccount = { viewModel.refreshKugouProfileAndPlaylists { msg -> showTopToast(msg) } },
+                            onStartQr = { viewModel.startKugouQrLogin() },
+                            onCancelQr = { viewModel.cancelKugouQrLogin() },
+                            onSendSms = { m, cb -> viewModel.sendKugouSmsCode(m, cb) },
+                            onLoginSms = { m, c, u, cb -> viewModel.loginKugouWithSmsCode(m, c, u, cb) },
+                            onLoginManual = { raw, cb -> viewModel.loginKugouWithManualCredential(raw, cb) },
+                            onClearMultiAccounts = { viewModel.clearKugouMultiAccounts() },
+                            onLogout = { viewModel.logoutKugou() },
+                            onOpenPlaylist = { pl ->
+                                viewModel.openKugouPlaylistDetail(pl)
+                                pushSubPage(SubPage.KugouPlaylistDetail)
+                            },
+                            onSearch = { viewModel.searchKugouCatalog(it) },
+                            onPlaySong = onPlaySongWithAction,
+                            onToggleFavorite = onToggleFavoriteCb,
+                            onAddToQueueNext = onAddToQueueNextCb,
+                            onDownloadSong = onDownloadSongCb,
+                            onSwitchSource = onSwitchSourceForSong,
+                            onShowToast = showTopToast
+                        )
+
+                        SubPage.KugouPlaylistDetail -> com.algermusic.player.ui.screens.KugouPlaylistDetailScreen(
+                            playlist = kugouState.selectedPlaylist,
+                            songs = kugouState.selectedPlaylistSongs,
+                            isLoading = kugouState.isLoadingPlaylistSongs,
+                            currentSongId = currentSongId,
+                            isPlaying = isPlaying,
+                            isFavorite = isFav,
+                            onBack = { popSubPage() },
+                            onPlaySong = onPlaySongWithAction,
+                            onToggleFavorite = onToggleFavoriteCb,
+                            onAddToQueueNext = onAddToQueueNextCb,
+                            onDownloadSong = onDownloadSongCb,
+                            onSwitchSource = onSwitchSourceForSong
+                        )
 
                         SubPage.QqMusic -> QqMusicScreen(
                             state = qqState,
@@ -1736,7 +1835,8 @@ fun MainScreen(
                                     hideHeroCover = isHeroCoverInFlight,
                                     onHeroCoverBoundsChanged = { playerCoverBoundsInRoot = it },
                                     hasExternalOverlay = hasGlassOverlay || showPlayerStyleGallery,
-                                    onBackdropReady = { activePlayerBackdrop = it }
+                                    onBackdropReady = { activePlayerBackdrop = it },
+                                    onShowToast = showTopToast
                                 )
                             }
 
@@ -2020,7 +2120,7 @@ fun MainScreen(
                         availableTiers = playerState.availableQualityTiers,
                         isProbingQualities = playerState.isProbingQualities,
                         onRefreshQualities = {
-                            viewModel.playerController.probeAvailableQualitiesForCurrentSong(forceRefresh = true)
+                            viewModel.playerController.probeAvailableQualitiesForCurrentSong(forceRefresh = false)
                         },
                         lxScripts = settings.lxMusicScripts,
                         sourceLatencies = sourceLatencies,
@@ -2042,10 +2142,28 @@ fun MainScreen(
                     )
                 }
 
+                if (showWebDavDialogFromAccount) {
+                    com.algermusic.player.ui.components.WebDavSyncConfigDialog(
+                        initialConfig = settings.webDavSyncConfig,
+                        syncState = webDavSyncState,
+                        nasWebDavFallback = viewModel.findNasWebDavFallbackServer(),
+                        onDismiss = { showWebDavDialogFromAccount = false },
+                        onSaveConfig = { viewModel.saveWebDavSyncConfig(it) },
+                        onTestWriteAccess = { viewModel.testWebDavSyncWriteAccess(it) },
+                        onSyncNow = { cfg ->
+                            viewModel.syncWebDavIncrementalNow(cfg) { msg -> showTopToast(msg) }
+                        },
+                        onBrowseDir = { cfg, path -> viewModel.browseWebDavDirectories(cfg, path) },
+                        onCreateDir = { cfg, parent, name -> viewModel.createWebDavDirectory(cfg, parent, name) }
+                    )
+                }
+
                 AlgerLiquidMenuOverlayHost(
                     state = mainMenuHost,
                     backdrop = mainBackdrop
                 )
+
+                com.algermusic.player.ui.components.GlobalTopToastHost(state = topToastState)
             }
         }
         }

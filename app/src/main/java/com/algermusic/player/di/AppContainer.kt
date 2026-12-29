@@ -39,6 +39,7 @@ class AppContainer(context: Context) {
     val settingsRepository = SettingsRepository(appContext)
     val apiClient = NeteaseApiClient(settingsRepository, okHttpClient)
     val qqMusicService = QqMusicService(settingsRepository, okHttpClient)
+    val kugouAuthService = com.algermusic.player.data.api.KugouAuthService(settingsRepository, okHttpClient)
     val bilibiliService = BilibiliService(settingsRepository, okHttpClient)
     val thirdPartyMusicService = ThirdPartyMusicService(apiClient, qqMusicService, okHttpClient)
     val playlistLinkImportService = com.algermusic.player.data.api.PlaylistLinkImportService(

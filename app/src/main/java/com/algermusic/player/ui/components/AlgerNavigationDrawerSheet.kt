@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.outlined.Bedtime
+import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Dns
@@ -342,6 +343,8 @@ fun AlgerSlideAsideDrawer(
 
 @Composable
 fun AlgerNavigationDrawerSheet(
+    accountSummary: String = "未登录",
+    accountLoggedIn: Boolean = false,
     eqConfig: EqualizerConfig,
     currentQuality: String,
     enabledLxCount: Int,
@@ -351,6 +354,7 @@ fun AlgerNavigationDrawerSheet(
     remoteConnected: Boolean = false,
     nasStatusText: String = "飞牛 fnOS",
     nasConfigured: Boolean = false,
+    onOpenAccountManagement: () -> Unit = {},
     onOpenEqualizer: () -> Unit,
     onOpenSourceAndQuality: () -> Unit,
     onOpenThirdPartyZone: () -> Unit = {},
@@ -420,7 +424,7 @@ fun AlgerNavigationDrawerSheet(
                 }
             }
 
-            // 中部：iOS 分组圆角列表容器（纤细单行条目，零大方块）
+            // 中部：iOS 分组圆角列表容器（顶部首项收拢统一账号管理入口）
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -428,6 +432,16 @@ fun AlgerNavigationDrawerSheet(
                     .padding(horizontal = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                DrawerGroupedCard(cardBg = cardBg) {
+                    DrawerMenuRow(
+                        icon = Icons.Outlined.AccountCircle,
+                        title = "账号管理",
+                        status = accountSummary,
+                        statusHighlight = accountLoggedIn,
+                        onClick = onOpenAccountManagement
+                    )
+                }
+
                 DrawerGroupedCard(cardBg = cardBg) {
                     val eqStatus = if (eqConfig.isEnabled) {
                         EqualizerConfig.PRESETS[eqConfig.activePresetName]?.first ?: "自定义"

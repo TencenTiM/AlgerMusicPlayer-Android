@@ -23,7 +23,9 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -164,6 +166,7 @@ private data class OutputRouteItem(
  * - 页内「继续播放」队列支持右侧 ≡ 拖拽手柄实时调整播放顺序
  * - 页内毛玻璃「音频输出设备」悬浮卡片 + 实时系统音量胶囊条
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun IosAppleMusicPlayerLayout(
     song: SongItem?,
@@ -206,7 +209,8 @@ internal fun IosAppleMusicPlayerLayout(
     onOpenDrivingMode: () -> Unit = {},
     onOpenLyricSearch: (SongItem) -> Unit = {},
     onToggleTranslation: () -> Unit = {},
-    lyricLayoutMode: com.algermusic.player.model.LyricLayoutMode = com.algermusic.player.model.LyricLayoutMode.NORMAL
+    lyricLayoutMode: com.algermusic.player.model.LyricLayoutMode = com.algermusic.player.model.LyricLayoutMode.NORMAL,
+    onLongPressCover: () -> Unit = {}
 ) {
     val haptic = LocalHapticFeedback.current
     val menuHost = LocalLiquidMenuHost.current
@@ -580,7 +584,7 @@ internal fun IosAppleMusicPlayerLayout(
                                 Modifier
                             }
                         )
-                        .clickable(
+                        .combinedClickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                             onClick = {
@@ -588,6 +592,11 @@ internal fun IosAppleMusicPlayerLayout(
                                     IosPlayerSubMode.LYRICS
                                 } else {
                                     IosPlayerSubMode.COVER
+                                }
+                            },
+                            onLongClick = {
+                                if (subMode == IosPlayerSubMode.COVER) {
+                                    onLongPressCover()
                                 }
                             }
                         )

@@ -249,32 +249,29 @@ class UnblockMusicService(
             targetQualityLevel ?: if (preferLossless) MusicQualityLevel.LOSSLESS else MusicQualityLevel.EXHIGH
         )
         val progressive = onEarlyCandidate != null
-        // 非渐进模式：首个低音质命中后再给宽限窗口等无损；渐进模式：低音质先交给播放器起播，本次竞速继续等目标音质，不再二次解析
-        val graceWindowMs = if (allowFastStart) 4_000L else 5_500L
         val memoKey = "${song.id}|$targetRank"
         val memoPlatform = bestPlatformMemo[memoKey]?.takeIf { m -> uniquePlatforms.any { it.equals(m, ignoreCase = true) } }
-        // 记得上次给出高音质的源：先给它 2.5s，命中则直接高音质起播，避免先低后高
-        var earlyAllowedAtMs = if (progressive && memoPlatform != null) System.currentTimeMillis() + 2_500L else 0L
+
+        // 两段式质量优先竞速（对标 iOS v1.8.52 规范）：
+        // - 软上限 softDeadline = 3.5s：3.5s 内命中目标音质立刻取消其余源返回；低于目标音质则记为 bestFallback 继续等；
+        //   到达 3.5s 时若已有 bestFallback 立刻开播；若尚无命中则标记 softDeadlinePassed = true，此后任意源返回即刻开播。
+        // - 硬上限 hardDeadline = 5.5s（渐进升级模式后台最多多等至 8.5s），防止死源卡死切歌。
+        val softDeadlineMs = 3_500L
+        val hardDeadlineMs = if (progressive) 8_500L else 5_500L
+        val raceStartMs = System.currentTimeMillis()
+        val softDeadlineAtMs = raceStartMs + softDeadlineMs
+        val hardDeadlineAtMs = raceStartMs + hardDeadlineMs
+        var softDeadlinePassed = false
+        var earlyAllowedAtMs = if (progressive && memoPlatform != null) raceStartMs + 1_800L else 0L
         var earlyEmitted = false
 
         var fallback: BranchCandidate? = null
         var fallbackRank = -1
-        val hasLx = uniquePlatforms.any {
-            it.equals("lxmusic", ignoreCase = true) || it.startsWith("lx:", ignoreCase = true)
-        }
-        val raceTimeoutMs = when {
-            // 渐进模式已在播放，后台多给时间等慢源（落雪等）的无损
-            progressive -> 25_000L
-            hasLx -> 12_000L
-            else -> 10_000L
-        }
-        val raceStartMs = System.currentTimeMillis()
-        val noHitGiveUpMs = if (hasLx) 15_000L else 12_000L
 
         val raceJob = SupervisorJob()
         val raceScope = CoroutineScope(raceJob + Dispatchers.IO)
         try {
-            withTimeoutOrNull(raceTimeoutMs) {
+            withTimeoutOrNull(hardDeadlineMs) {
                 val platOf = HashMap<Deferred<BranchCandidate?>, String>()
                 val pending = uniquePlatforms.map { plat ->
                     raceScope.async {
@@ -282,51 +279,62 @@ class UnblockMusicService(
                     }.also { platOf[it] = plat }
                 }.toMutableList()
 
-                var graceDeadlineMs = Long.MAX_VALUE
-
                 while (pending.isNotEmpty()) {
                     val now = System.currentTimeMillis()
-                    // 渐进模式：到点即把当前最佳低音质交给播放器先播
-                    if (progressive && !earlyEmitted && fallback != null && now >= earlyAllowedAtMs) {
+                    if (now >= hardDeadlineAtMs) break
+
+                    if (now >= softDeadlineAtMs) {
+                        softDeadlinePassed = true
+                        if (!progressive && fallback != null) {
+                            break
+                        }
+                    }
+
+                    // 渐进模式：若已到早播窗口（或已过 3.5s 软上限）且有保底流，先交给播放器秒播
+                    if (progressive && !earlyEmitted && fallback != null && (now >= earlyAllowedAtMs || softDeadlinePassed)) {
                         earlyEmitted = true
                         val fb = fallback!!
                         onEarlyCandidate!!.invoke(UnblockResult(fb.url, fb.platform, fb.kbps, fb.size))
                     }
+
                     val waitUntil = when {
-                        progressive && fallback == null -> raceStartMs + noHitGiveUpMs
-                        progressive && !earlyEmitted -> earlyAllowedAtMs
-                        progressive -> Long.MAX_VALUE
-                        else -> graceDeadlineMs
+                        progressive && fallback != null && !earlyEmitted -> minOf(earlyAllowedAtMs, softDeadlineAtMs, hardDeadlineAtMs)
+                        !softDeadlinePassed -> minOf(softDeadlineAtMs, hardDeadlineAtMs)
+                        else -> hardDeadlineAtMs
                     }
                     val remaining = waitUntil - System.currentTimeMillis()
-                    if (progressive && fallback == null && remaining <= 0L) break
-                    if (!progressive && remaining <= 0L) break
+                    if (remaining <= 0L) {
+                        if (!softDeadlinePassed) {
+                            softDeadlinePassed = true
+                            if (!progressive && fallback != null) break
+                            continue
+                        } else {
+                            break
+                        }
+                    }
 
                     val selected: Pair<Deferred<BranchCandidate?>, BranchCandidate?>? =
-                        if (waitUntil == Long.MAX_VALUE) {
+                        withTimeoutOrNull(remaining.coerceAtLeast(1L)) {
                             select {
                                 pending.forEach { d ->
                                     d.onAwait { res -> d to res }
                                 }
                             }
-                        } else {
-                            withTimeoutOrNull(remaining.coerceAtLeast(1L)) {
-                                select {
-                                    pending.forEach { d ->
-                                        d.onAwait { res -> d to res }
-                                    }
-                                }
-                            }
                         }
 
                     if (selected == null) {
-                        if (progressive) continue else break
+                        if (!softDeadlinePassed && System.currentTimeMillis() >= softDeadlineAtMs) {
+                            softDeadlinePassed = true
+                            if (!progressive && fallback != null) break
+                            continue
+                        }
+                        if (progressive && !earlyEmitted && fallback != null) continue
+                        break
                     }
                     val (finished, res) = selected
                     pending.remove(finished)
                     val finishedPlat = platOf[finished]
                     if (progressive && memoPlatform != null && finishedPlat.equals(memoPlatform, ignoreCase = true)) {
-                        // 记忆源已返回（无论成败），不再推迟先播
                         earlyAllowedAtMs = 0L
                     }
 
@@ -347,18 +355,19 @@ class UnblockMusicService(
                     }
 
                     if (fallback == null || resRank > fallbackRank || (resRank == fallbackRank && res.kbps > fallback!!.kbps)) {
-                        val firstHit = fallback == null
                         fallback = res
                         fallbackRank = resRank
-                        if (firstHit) {
-                            graceDeadlineMs = System.currentTimeMillis() + graceWindowMs
-                        }
+                    }
+
+                    // 软上限已过且刚拿到首个有效流：非渐进模式立刻开播，绝不继续干等慢源
+                    if (softDeadlinePassed && !progressive) {
+                        break
                     }
                 }
                 null
             }?.let { return@withContext it }
         } finally {
-            // 立即取消慢源且不阻塞返回（避免同步 OkHttp.execute() 拖住胜出者 10~15 秒）
+            // 立即取消慢源且不阻塞返回，释放网络与协程资源
             raceJob.cancel()
         }
 

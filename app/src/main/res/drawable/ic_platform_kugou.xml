@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="44dp"
+    android:height="44dp"
+    android:viewportWidth="44"
+    android:viewportHeight="44">
+    <!-- 纯净酷狗音乐蓝底板（无活动宣传字、无 WEB 角标） -->
+    <path
+        android:fillColor="#0C8BFF"
+        android:pathData="M11,0 L33,0 C39.08,0 44,4.92 44,11 L44,33 C44,39.08 39.08,44 33,44 L11,44 C4.92,44 0,39.08 0,33 L0,11 C0,4.92 4.92,0 11,0 Z" />
+    <!-- 经典大号白色 K 徽标 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M13.5,11.5 L18.5,11.5 L18.5,20.2 L26.8,11.5 L32.6,11.5 L23.5,21.2 L33.2,32.5 L27.0,32.5 L19.9,24.0 L18.5,25.5 L18.5,32.5 L13.5,32.5 Z" />
+</vector>
